@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from asset_master_match.core.config import MAX_ASSET_NAME_LENGTH, MAX_PROMPT_FIELD_LENGTH
+from asset_master_match.core.far_rules import extract_uom_from_asset
 from asset_master_match.prompts.loader import load_prompt
 from asset_master_match.utils.helpers import sanitize_prompt_field, to_int_or_none
 
@@ -75,4 +77,51 @@ def build_subcategory_prompt(
         "recommend_subcategory.md",
         asset_name=_field(asset_name, MAX_ASSET_NAME_LENGTH) or "(empty)",
         asset_description=desc or "(none)",
+    )
+
+
+def build_make_and_model_prompt(
+    asset_name: str,
+    asset_description: str = "",
+) -> str:
+    """Partial-match prompt: split Make (make_model) and Model (model) in one call."""
+    desc = _field(asset_description, MAX_PROMPT_FIELD_LENGTH)
+    return load_prompt(
+        "generate_make_and_model.md",
+        asset_name=_field(asset_name, MAX_ASSET_NAME_LENGTH) or "(empty)",
+        asset_description=desc or "(none)",
+    )
+
+
+def format_asset_context_for_prompt(asset: Mapping[str, Any] | None) -> str:
+    """Format optional Cost/Count/UOM/Category/AssetClass hints for wipe-path generation."""
+    if not isinstance(asset, Mapping):
+        return "(none)"
+    parts: list[str] = []
+    for key in ("AssetClass", "Category", "AssetType", "Cost", "Count"):
+        val = asset.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        rendered = _field(val, MAX_PROMPT_FIELD_LENGTH)
+        if rendered:
+            parts.append(f"{key}={rendered}")
+    uom = extract_uom_from_asset(asset)
+    if uom:
+        parts.append(f"UOM={_field(uom, MAX_PROMPT_FIELD_LENGTH)}")
+    return " | ".join(parts) if parts else "(none)"
+
+
+def build_wipe_master_prompt(
+    asset_name: str,
+    asset_description: str = "",
+    *,
+    asset: Mapping[str, Any] | None = None,
+) -> str:
+    """Wipe-path prompt: MakeModel + AuditIndicator + TrackingMethod + AuditMethod + Split."""
+    desc = _field(asset_description, MAX_PROMPT_FIELD_LENGTH)
+    return load_prompt(
+        "generate_wipe_master.md",
+        asset_name=_field(asset_name, MAX_ASSET_NAME_LENGTH) or "(empty)",
+        asset_description=desc or "(none)",
+        asset_context=format_asset_context_for_prompt(asset),
     )

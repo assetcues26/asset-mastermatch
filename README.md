@@ -177,6 +177,8 @@ Flat `results` in input order. The body also includes `request_id` (the same id 
       },
       "MatchFound": "Y",
       "MakeModelGenerated": "N",
+      "ModelGenerated": "N",
+      "SubCategoryGenerated": "N",
       "Message": null
     },
     {
@@ -197,13 +199,15 @@ Flat `results` in input order. The body also includes `request_id` (the same id 
         "CategoryId": 2744,
         "SubCategory": "Cassette AC",
         "SubCategoryId": 83160,
-        "MakeModel": "Voltas 2.0 Ton Inverter Cassette AC",
+        "MakeModel": "Voltas",
         "MakeModelId": null,
-        "Model": null,
+        "Model": "2.0 Ton Inverter Cassette AC",
         "ModelId": null
       },
       "MatchFound": "Y",
       "MakeModelGenerated": "Y",
+      "ModelGenerated": "Y",
+      "SubCategoryGenerated": "N",
       "Message": null
     }
   ]
@@ -213,12 +217,25 @@ Flat `results` in input order. The body also includes `request_id` (the same id 
 | Flag | Meaning |
 |------|---------|
 | `MatchFound: Y` | At least one Pinecone hit; one candidate chosen |
-| `MatchFound: N` | No acceptable match (or item error). Wipe path may still return a `master` object with generated MakeModel; AssetClass/Category (text and/or ids) are echoed from input when present. |
-| `MakeModelGenerated: Y` | MakeModel was generated; `MakeModelId` is `null` |
+| `MatchFound: N` | No acceptable match (or item error). Wipe path may still return a `master` object with generated MakeModel and Model; AssetClass/Category (text and/or ids) are echoed from input when present. |
+| `MakeModelGenerated: Y` | MakeModel was generated (brand/manufacturer when branded, or concise product name when unbranded); `MakeModelId` is `null` |
 | `MakeModelGenerated: N` | MakeModel taken from Pinecone; id kept |
-| `Model` / `ModelId` | Product model from Pinecone `model` / `modelid`. Null when that row has no model, and on the wipe path (no master row). Kept even when MakeModel text is generated. |
+| `ModelGenerated: Y` | `Model` was generated (on wipe path or partial match where `MakeModelGenerated == "Y"` and a product model exists); `ModelId` is `null` |
+| `ModelGenerated: N` | `Model` was not generated (taken from Pinecone when `MakeModelGenerated == "N"`, or `null` when unbranded / no model exists) |
+| `Model` / `ModelId` | Product model (`model` / `modelid` from Pinecone when `MakeModelGenerated: N`, or generated without brand repetition and `ModelId: null` when `MakeModelGenerated: Y` or `MatchFound: N`) |
 | `SubCategoryGenerated: Y` | Wipe path generated SubCategory text; `SubCategoryId` is `null` |
 | `SubCategoryGenerated: N` | SubCategory not generated (from Pinecone or left null) |
+
+### Wipe-path-only `master` fields (`MatchFound: "N"`)
+
+When no acceptable customer master row fits (`MatchFound: "N"`, `SubCategoryId: null`), `master` also includes four FAR tracking/splitting attributes (completely **omitted** on `MatchFound: "Y"` and `Error: true` rows):
+
+| Field inside `master` | Values | Rule |
+|---|---|---|
+| `AuditIndicator` | `"Yes"` \| `"No"` \| `"Not defined"` | Single-best doctrine (`far-invoice-extractor` rules). Invalid/missing LLM pairings abstain to `"Not defined"`. |
+| `TrackingMethod` | `"Manual Tracking"` \| `"Passive Tracking"` \| `"Active Tracking"` \| `null` | Non-null only when `AuditIndicator == "Yes"`; `null` otherwise. |
+| `AuditMethod` | `"Manual Audit"` \| `"Title Deed Verification"` \| `"Self Certification"` \| `"Barcode Audit"` \| `"RFID Audit"` \| `"GPS"` \| `"RTLS"` \| `"End Point Management"` \| `null` | Strictly paired 1:1 with `TrackingMethod` tier; `null` when `AuditIndicator != "Yes"`. |
+| `Split` | `"Y"` \| `"N"` | Whether this asset type can be split into unit-by-unit records (e.g. Laptop → `"Y"`, Sugar in KG → `"N"`). Measurable UOMs (`KG`, `Litre`, `Meter`, `FT2`, …) deterministically veto to `"N"`. |
 
 `Message` is **fixed text from this service only** (never free-form LLM prose):
 

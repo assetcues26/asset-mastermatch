@@ -29,9 +29,16 @@ from asset_master_match.core.config import (
     PINECONE_TOP_K,
     USE_COMBINED_EMBED_QUERY,
 )
+from asset_master_match.core.far_rules import (
+    extract_uom_from_asset,
+    resolve_split_flag,
+    resolve_tracking_config,
+)
 from asset_master_match.prompts.builders import (
+    build_make_and_model_prompt,
     build_select_candidate_prompt,
     build_subcategory_prompt,
+    build_wipe_master_prompt,
 )
 from asset_master_match.services.gemini_service import (
     generate_embedding,
@@ -88,6 +95,7 @@ _RESERVED_RESULT_KEYS = frozenset(
         "master",
         "MatchFound",
         "MakeModelGenerated",
+        "ModelGenerated",
         "SubCategoryGenerated",
         "Message",
         "Error",
@@ -145,12 +153,7 @@ def _merge_candidates(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
     order: list[str] = []
     for group in groups:
         for row in group:
-            key = str(
-                row.get("_id")
-                or row.get("modelid")
-                or row.get("makemodelid")
-                or id(row)
-            )
+            key = str(row.get("_id") or row.get("modelid") or row.get("makemodelid") or id(row))
             current = merged.get(key)
             if current is None:
                 merged[key] = row
@@ -172,9 +175,7 @@ def _row_match_text(row: dict[str, Any]) -> str:
     return make_model or model
 
 
-def _snap_to_existing(
-    proposed: str, candidates: list[dict[str, Any]]
-) -> dict[str, Any] | None:
+def _snap_to_existing(proposed: str, candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Use the master whose MakeModel or Model is already inside the rewritten text."""
     proposed_norm = normalize_text(proposed).casefold()
     best: dict[str, Any] | None = None
@@ -286,9 +287,17 @@ def _master_from_candidate(
     *,
     make_model: str,
     make_model_generated: str,
+    generated_model: str | None = None,
+    replace_model: bool = False,
 ) -> dict[str, Any]:
     generated = make_model_generated.upper() == "Y"
     make_model_id = None if generated else to_int_or_none(candidate.get("makemodelid"))
+    if replace_model:
+        model_val = generated_model
+        model_id = None
+    else:
+        model_val = safe_str(candidate.get("model"))
+        model_id = to_int_or_none(candidate.get("modelid"))
     return {
         "AssetClass": safe_str(candidate.get("assetclass")),
         "AssetClassId": to_int_or_none(candidate.get("assetclassid")),
@@ -298,8 +307,8 @@ def _master_from_candidate(
         "SubCategoryId": to_int_or_none(candidate.get("subcategoryid")),
         "MakeModel": make_model,
         "MakeModelId": make_model_id,
-        "Model": safe_str(candidate.get("model")),
-        "ModelId": to_int_or_none(candidate.get("modelid")),
+        "Model": model_val,
+        "ModelId": model_id,
     }
 
 
@@ -309,6 +318,7 @@ def _no_match_result(echoed: dict[str, Any], message: str) -> dict[str, Any]:
         "master": None,
         "MatchFound": "N",
         "MakeModelGenerated": "N",
+        "ModelGenerated": "N",
         "SubCategoryGenerated": "N",
         "Message": message,
     }
@@ -322,24 +332,37 @@ def _generated_without_master(
     message: str,
     deadline: float | None,
 ) -> dict[str, Any]:
-    """No master row fit. Still return a MakeModel so the output is not blank."""
+    """No master row fit. Generate MakeModel + Model + FAR tracking/split attributes."""
     if _deadline_hit(deadline):
         return _error_result(echoed, MSG_TIMED_OUT)
-    proposed = ""
+    wipe_data: dict[str, Any] = {}
     try:
-        proposed = _generate_make_model_text(asset_name, asset_description, request_id)
+        wipe_data = _generate_wipe_master_details(
+            asset_name,
+            asset_description,
+            echoed,
+            request_id,
+        )
     except Exception as exc:
         _log_stage_failure(request_id, "select", exc)
-    if _is_placeholder_make_model(proposed):
-        proposed = sanitize_make_model(asset_name, MAX_MAKE_MODEL_LENGTH)
+
+    proposed_make, proposed_model, model_generated = _normalize_generated_make_and_model(
+        wipe_data.get("make_model"),
+        wipe_data.get("model"),
+        asset_name,
+    )
+
+    audit_indicator, tracking_method, audit_method = resolve_tracking_config(wipe_data)
+    split_flag = resolve_split_flag(
+        wipe_data.get("split"),
+        uom=extract_uom_from_asset(echoed),
+    )
 
     sub_category = None
     sub_generated = "N"
     if ENABLE_SUBCATEGORY_GENERATION and not _deadline_hit(deadline):
         try:
-            sub_category = _generate_subcategory_text(
-                asset_name, asset_description, request_id
-            )
+            sub_category = _generate_subcategory_text(asset_name, asset_description, request_id)
         except Exception as exc:
             _log_stage_failure(request_id, "subcategory", exc)
         if sub_category:
@@ -358,13 +381,18 @@ def _generated_without_master(
             "CategoryId": to_int_or_none(echoed.get("CategoryId")),
             "SubCategory": sub_category,
             "SubCategoryId": None,
-            "MakeModel": proposed,
+            "MakeModel": proposed_make,
             "MakeModelId": None,
-            "Model": None,
+            "Model": proposed_model,
             "ModelId": None,
+            "AuditIndicator": audit_indicator,
+            "TrackingMethod": tracking_method,
+            "AuditMethod": audit_method,
+            "Split": split_flag,
         },
         "MatchFound": "N",
         "MakeModelGenerated": "Y",
+        "ModelGenerated": model_generated,
         "SubCategoryGenerated": sub_generated,
         "Message": message,
     }
@@ -376,6 +404,7 @@ def _error_result(echoed: dict[str, Any], message: str) -> dict[str, Any]:
         "master": None,
         "MatchFound": "N",
         "MakeModelGenerated": "N",
+        "ModelGenerated": "N",
         "SubCategoryGenerated": "N",
         "Message": message,
         "Error": True,
@@ -502,39 +531,74 @@ def _stable_master(candidates: list[dict[str, Any]]) -> dict[str, Any]:
     return sorted(candidates, key=sort_key)[0]
 
 
-def _generate_make_model_text(asset_name: str, asset_description: str, request_id: str) -> str:
-    """Fill a blank or N/A MakeModel. Does not choose a different master row."""
-    prompt = (
-        "The matched master row has no MakeModel (it is N/A). "
-        "Write the MakeModel text for this asset. "
-        "Use AssetName. Add a concrete size or model from AssetDescription only when it belongs to that product. "
-        "Do not answer N/A, NA, or empty. "
-        'Return only JSON: {"make_model": "<text>"}\n'
-        f"<asset_name>\n{asset_name}\n</asset_name>\n"
-        f"<asset_description>\n{asset_description or '(none)'}\n</asset_description>"
+def _normalize_generated_make_and_model(
+    raw_make_model: Any,
+    raw_model: Any,
+    fallback_asset_name: str,
+) -> tuple[str, str | None, str]:
+    """Sanitize generated Make + Model split and return ``(make_model, model, model_generated)``."""
+    make_model = sanitize_make_model(raw_make_model, MAX_MAKE_MODEL_LENGTH)
+    if _is_placeholder_make_model(make_model):
+        make_model = sanitize_make_model(fallback_asset_name, MAX_MAKE_MODEL_LENGTH)
+
+    model_clean = sanitize_make_model(raw_model, MAX_MAKE_MODEL_LENGTH)
+    if _is_placeholder_make_model(model_clean):
+        model: str | None = None
+    else:
+        # Strip redundant leading brand prefix ("Apple" + "Apple MacBook Pro" -> "MacBook Pro").
+        prefix = f"{make_model} "
+        if make_model and model_clean.casefold().startswith(prefix.casefold()):
+            model_clean = sanitize_make_model(
+                model_clean[len(prefix) :],
+                MAX_MAKE_MODEL_LENGTH,
+            )
+        if _is_placeholder_make_model(model_clean) or texts_match(model_clean, make_model):
+            model = None
+        else:
+            model = model_clean
+
+    return make_model, model, ("Y" if model is not None else "N")
+
+
+def _generate_make_and_model_details(
+    asset_name: str,
+    asset_description: str,
+    request_id: str,
+) -> dict[str, Any]:
+    """Generate split Make (make_model) and Model (model) for partial matches."""
+    prompt = build_make_and_model_prompt(asset_name, asset_description)
+    data = generate_json(prompt, request_id=request_id)
+    return data if isinstance(data, dict) else {}
+
+
+def _generate_wipe_master_details(
+    asset_name: str,
+    asset_description: str,
+    asset: dict[str, Any],
+    request_id: str,
+) -> dict[str, Any]:
+    """Wipe-path only: MakeModel + Model + AuditIndicator + TrackingMethod + AuditMethod + Split."""
+    prompt = build_wipe_master_prompt(
+        asset_name,
+        asset_description,
+        asset=asset,
     )
     data = generate_json(prompt, request_id=request_id)
-    return safe_str(data.get("make_model")) or ""
+    return data if isinstance(data, dict) else {}
 
 
-def _generate_subcategory_text(
-    asset_name: str, asset_description: str, request_id: str
-) -> str:
+def _generate_subcategory_text(asset_name: str, asset_description: str, request_id: str) -> str:
     """Wipe-path only: short generic SubCategory text. Never invents ids."""
     prompt = build_subcategory_prompt(asset_name, asset_description)
     data = generate_json(prompt, request_id=request_id)
-    return sanitize_prompt_field(
-        data.get("sub_category"), MAX_PROMPT_FIELD_LENGTH
-    )
+    return sanitize_prompt_field(data.get("sub_category"), MAX_PROMPT_FIELD_LENGTH)
 
 
 def _candidates_above_threshold(
     candidates: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     return [
-        row
-        for row in candidates
-        if (score := _score(row)) is not None and score >= MIN_MATCH_SCORE
+        row for row in candidates if (score := _score(row)) is not None and score >= MIN_MATCH_SCORE
     ]
 
 
@@ -548,17 +612,16 @@ def _complete_match_from_candidate(
     *,
     force_generate_make_model: bool = False,
 ) -> dict[str, Any]:
-    """Keep taxonomy from chosen row; generate MakeModel only when needed."""
+    """Keep taxonomy from chosen row; generate Make + Model when MakeModel is generated."""
     stored = safe_str(chosen.get("makemodel")) or ""
     need_generate = force_generate_make_model or _is_placeholder_make_model(stored)
     if not need_generate:
         return {
             **echoed,
-            "master": _master_from_candidate(
-                chosen, make_model=stored, make_model_generated="N"
-            ),
+            "master": _master_from_candidate(chosen, make_model=stored, make_model_generated="N"),
             "MatchFound": "Y",
             "MakeModelGenerated": "N",
+            "ModelGenerated": "N",
             "SubCategoryGenerated": "N",
             "Message": None,
         }
@@ -566,21 +629,27 @@ def _complete_match_from_candidate(
     if _deadline_hit(deadline):
         return _error_result(echoed, MSG_TIMED_OUT)
     try:
-        proposed = _generate_make_model_text(
-            asset_name, asset_description, request_id
-        )
+        gen_data = _generate_make_and_model_details(asset_name, asset_description, request_id)
     except Exception as exc:
         _log_stage_failure(request_id, "select", exc)
         return _error_result(echoed, _message_for_select_exc(exc))
-    if _is_placeholder_make_model(proposed):
-        proposed = sanitize_make_model(asset_name, MAX_MAKE_MODEL_LENGTH)
+    proposed_make, proposed_model, model_generated = _normalize_generated_make_and_model(
+        gen_data.get("make_model"),
+        gen_data.get("model"),
+        asset_name,
+    )
     return {
         **echoed,
         "master": _master_from_candidate(
-            chosen, make_model=proposed, make_model_generated="Y"
+            chosen,
+            make_model=proposed_make,
+            make_model_generated="Y",
+            generated_model=proposed_model,
+            replace_model=True,
         ),
         "MatchFound": "Y",
         "MakeModelGenerated": "Y",
+        "ModelGenerated": model_generated,
         "SubCategoryGenerated": "N",
         "Message": None,
     }
@@ -599,9 +668,7 @@ def _candidate_debug_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "model": safe_str(row.get("model")),
                 "modelid": to_int_or_none(row.get("modelid")),
                 "assetclass": safe_str(row.get("assetclass")),
-                "category": safe_str(
-                    row.get("category") or row.get("categoryname")
-                ),
+                "category": safe_str(row.get("category") or row.get("categoryname")),
                 "subcategory": safe_str(row.get("subcategory")),
                 "_id": safe_str(row.get("_id")),
             }
@@ -615,9 +682,10 @@ def _finish_with_debug(
 ) -> dict[str, Any]:
     if debug is not None:
         master = result.get("master") if isinstance(result.get("master"), dict) else None
-        debug["final"] = {
+        final_summary: dict[str, Any] = {
             "MatchFound": result.get("MatchFound"),
             "MakeModelGenerated": result.get("MakeModelGenerated"),
+            "ModelGenerated": result.get("ModelGenerated"),
             "SubCategoryGenerated": result.get("SubCategoryGenerated"),
             "Message": result.get("Message"),
             "Error": result.get("Error"),
@@ -626,6 +694,12 @@ def _finish_with_debug(
             "Model": None if master is None else master.get("Model"),
             "ModelId": None if master is None else master.get("ModelId"),
         }
+        if master is not None and "AuditIndicator" in master:
+            final_summary["AuditIndicator"] = master.get("AuditIndicator")
+            final_summary["TrackingMethod"] = master.get("TrackingMethod")
+            final_summary["AuditMethod"] = master.get("AuditMethod")
+            final_summary["Split"] = master.get("Split")
+        debug["final"] = final_summary
         maybe_log_match(debug)
     return result
 
@@ -661,9 +735,7 @@ def _llm_review_match(
             if debug is not None:
                 debug["decision_path"] = "llm_review→timed_out"
             return _error_result(echoed, MSG_TIMED_OUT)
-        prompt = build_select_candidate_prompt(
-            asset_name, eligible, asset_description
-        )
+        prompt = build_select_candidate_prompt(asset_name, eligible, asset_description)
         llm = generate_json(prompt, request_id=request_id)
     except Exception as exc:
         _log_stage_failure(request_id, "llm-review", exc)
@@ -773,9 +845,7 @@ def match_one_asset(
             "AssetClassId": asset_class_id,
             "AssetName": asset_name,
             "AssetDescription_raw": asset_description or None,
-            "search_mode": (
-                "combined" if USE_COMBINED_EMBED_QUERY else "two_step"
-            ),
+            "search_mode": ("combined" if USE_COMBINED_EMBED_QUERY else "two_step"),
             "USE_COMBINED_EMBED_QUERY": USE_COMBINED_EMBED_QUERY,
             "ENABLE_LLM_REVIEW": ENABLE_LLM_REVIEW,
             "embed_queries": [],
@@ -800,24 +870,16 @@ def match_one_asset(
         if debug is not None:
             debug["AssetDescription_cleaned"] = cleaned_desc or None
             debug["AssetDescription_for_embed"] = cleaned_desc or None
-            debug["embed_queries"].append(
-                {"stage": "combined", "text": query_text}
-            )
+            debug["embed_queries"].append({"stage": "combined", "text": query_text})
         try:
             embedding = generate_embedding(query_text, request_id=item_id)
         except Exception as exc:
             _log_stage_failure(item_id, "embed", exc)
-            return _finish_with_debug(
-                _error_result(echoed, _message_for_embed_exc(exc)), debug
-            )
+            return _finish_with_debug(_error_result(echoed, _message_for_embed_exc(exc)), debug)
         if not embedding:
-            return _finish_with_debug(
-                _error_result(echoed, MSG_EMBED_FAILED), debug
-            )
+            return _finish_with_debug(_error_result(echoed, MSG_EMBED_FAILED), debug)
         if _deadline_hit(deadline):
-            return _finish_with_debug(
-                _error_result(echoed, MSG_TIMED_OUT), debug
-            )
+            return _finish_with_debug(_error_result(echoed, MSG_TIMED_OUT), debug)
         try:
             candidates = query_masterdata(
                 embedding,
@@ -828,29 +890,21 @@ def match_one_asset(
             )
         except Exception as exc:
             _log_stage_failure(item_id, "pinecone", exc)
-            return _finish_with_debug(
-                _error_result(echoed, MSG_PINECONE_UNAVAILABLE), debug
-            )
+            return _finish_with_debug(_error_result(echoed, MSG_PINECONE_UNAVAILABLE), debug)
     else:
         # Default: name-first embed, optional second query with raw description.
         try:
             name_embedding = generate_embedding(asset_name, request_id=item_id)
         except Exception as exc:
             _log_stage_failure(item_id, "embed", exc)
-            return _finish_with_debug(
-                _error_result(echoed, _message_for_embed_exc(exc)), debug
-            )
+            return _finish_with_debug(_error_result(echoed, _message_for_embed_exc(exc)), debug)
         if not name_embedding:
-            return _finish_with_debug(
-                _error_result(echoed, MSG_EMBED_FAILED), debug
-            )
+            return _finish_with_debug(_error_result(echoed, MSG_EMBED_FAILED), debug)
         if debug is not None:
             debug["embed_queries"].append({"stage": "name", "text": asset_name})
 
         if _deadline_hit(deadline):
-            return _finish_with_debug(
-                _error_result(echoed, MSG_TIMED_OUT), debug
-            )
+            return _finish_with_debug(_error_result(echoed, MSG_TIMED_OUT), debug)
         try:
             candidates = query_masterdata(
                 name_embedding,
@@ -898,9 +952,7 @@ def match_one_asset(
                         debug["embed_queries"].append(
                             {"stage": "name_plus_desc", "text": query_text}
                         )
-                    desc_embedding = generate_embedding(
-                        query_text, request_id=item_id
-                    )
+                    desc_embedding = generate_embedding(query_text, request_id=item_id)
                     if desc_embedding:
                         described = query_masterdata(
                             desc_embedding,
@@ -912,17 +964,13 @@ def match_one_asset(
                         if debug is not None:
                             debug["desc_search_ran"] = True
                             debug["desc_skip_reason"] = None
-                            debug["pinecone_desc_hits"] = _candidate_debug_rows(
-                                described
-                            )
+                            debug["pinecone_desc_hits"] = _candidate_debug_rows(described)
                         candidates = _merge_candidates(candidates, described)
                 except Exception as exc:
                     _log_stage_failure(item_id, "description-search", exc)
         except Exception as exc:
             _log_stage_failure(item_id, "pinecone", exc)
-            return _finish_with_debug(
-                _error_result(echoed, MSG_PINECONE_UNAVAILABLE), debug
-            )
+            return _finish_with_debug(_error_result(echoed, MSG_PINECONE_UNAVAILABLE), debug)
 
     if debug is not None:
         debug["candidates_merged"] = _candidate_debug_rows(candidates)

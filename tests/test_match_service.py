@@ -139,9 +139,7 @@ def test_match_one_no_pinecone_hits(mock_embedding, mock_pinecone, mock_llm):
     assert "No master data" in result["Message"]
 
 
-def test_wipe_echoes_input_asset_class_and_category(
-    mock_embedding, mock_pinecone, mock_llm
-):
+def test_wipe_echoes_input_asset_class_and_category(mock_embedding, mock_pinecone, mock_llm):
     """Wipe path copies caller's AssetClass/Category into master (text and/or ids)."""
     mock_embedding()
     mock_pinecone([])
@@ -505,7 +503,12 @@ def test_match_one_master_follows_top_score(
 ):
     mock_embedding()
     low = {**sample_candidate, "makemodel": "Other model", "makemodelid": 2, "score": 0.70}
-    high = {**sample_candidate, "makemodel": "Linear Workstation Small", "makemodelid": 1003, "score": 0.91}
+    high = {
+        **sample_candidate,
+        "makemodel": "Linear Workstation Small",
+        "makemodelid": 1003,
+        "score": 0.91,
+    }
     mock_pinecone([low, high])
 
     def _boom(*_a, **_k):
@@ -831,3 +834,132 @@ def test_match_debug_log_writes_when_enabled(
     assert line["search_mode"] == "two_step"
     assert "candidates_merged" in line
     assert line["final"]["MatchFound"] == "Y"
+
+
+def test_wipe_populates_tracking_and_split_fields_for_laptop(
+    mock_embedding, mock_pinecone, mock_llm
+):
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm(
+        {
+            "make_model": "Apple",
+            "model": "MacBook Pro 14 M3",
+            "audit_indicator": "Yes",
+            "tracking_method": "Active Tracking",
+            "audit_method": "End Point Management",
+            "split": "Y",
+        }
+    )
+    result = match_one_asset(
+        {"AssetName": "Apple MacBook Pro 14 M3", "Cost": 185000, "Count": 1},
+        customer_id=2001,
+        request_id="wipe-laptop",
+    )
+    assert result["MatchFound"] == "N"
+    assert result["MakeModelGenerated"] == "Y"
+    assert result["ModelGenerated"] == "Y"
+    master = result["master"]
+    assert master["MakeModel"] == "Apple"
+    assert master["MakeModelId"] is None
+    assert master["Model"] == "MacBook Pro 14 M3"
+    assert master["ModelId"] is None
+    assert master["AuditIndicator"] == "Yes"
+    assert master["TrackingMethod"] == "Active Tracking"
+    assert master["AuditMethod"] == "End Point Management"
+    # Count=1 still returns Split="Y" because Laptop is a splittable asset type.
+    assert master["Split"] == "Y"
+
+
+def test_wipe_measurable_uom_vetoes_split_to_n(mock_embedding, mock_pinecone, mock_llm):
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm(
+        {
+            "make_model": "Granulated Sugar",
+            "model": None,
+            "audit_indicator": "No",
+            "tracking_method": None,
+            "audit_method": None,
+            "split": "Y",  # LLM mistakenly said Y; UOM=KG must veto to N
+        }
+    )
+    result = match_one_asset(
+        {"AssetName": "Sugar 25 KG", "UOM": "KG", "Count": 25},
+        customer_id=2001,
+        request_id="wipe-sugar",
+    )
+    assert result["MatchFound"] == "N"
+    assert result["MakeModelGenerated"] == "Y"
+    assert result["ModelGenerated"] == "N"
+    master = result["master"]
+    assert master["MakeModel"] == "Granulated Sugar"
+    assert master["Model"] is None
+    assert master["ModelId"] is None
+    assert master["AuditIndicator"] == "No"
+    assert master["TrackingMethod"] is None
+    assert master["AuditMethod"] is None
+    assert master["Split"] == "N"
+
+
+def test_wipe_invalid_tracking_pair_abstains_to_not_defined(
+    mock_embedding, mock_pinecone, mock_llm
+):
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm(
+        {
+            "make_model": "Custom industrial unit",
+            "audit_indicator": "Yes",
+            "tracking_method": "Passive Tracking",
+            "audit_method": "GPS",  # cross-tier mismatch
+            "split": "Y",
+        }
+    )
+    result = match_one_asset(
+        {"AssetName": "Custom industrial unit"},
+        customer_id=2001,
+        request_id="wipe-bad-pair",
+    )
+    master = result["master"]
+    assert master["AuditIndicator"] == "Not defined"
+    assert master["TrackingMethod"] is None
+    assert master["AuditMethod"] is None
+    assert master["Split"] == "Y"
+
+
+def test_matched_and_partial_make_model_rows_omit_wipe_only_fields(
+    mock_embedding, mock_pinecone, mock_llm, sample_candidate
+):
+    mock_embedding()
+    # 1. Full match (MakeModelGenerated="N")
+    mock_pinecone([sample_candidate])
+    matched = match_one_asset(
+        {"AssetName": "hdd 8 gb ram"},
+        customer_id=1004,
+        request_id="matched-omit",
+    )
+    assert matched["MatchFound"] == "Y"
+    assert matched["MakeModelGenerated"] == "N"
+    for key in ("AuditIndicator", "TrackingMethod", "AuditMethod", "Split"):
+        assert key not in matched["master"]
+        assert key not in matched
+
+    # 2. Partial MakeModel generation on existing SubCategory (MatchFound="Y", MakeModelGenerated="Y")
+    mock_pinecone([{**sample_candidate, "makemodel": "N/A", "model": "stale-model", "modelid": 99}])
+    mock_llm({"make_model": "Voltas", "model": "2.0 Ton Inverter Cassette AC"})
+    partial = match_one_asset(
+        {"AssetName": "Voltas 2.0 Ton Inverter Cassette AC"},
+        customer_id=1004,
+        request_id="partial-omit",
+    )
+    assert partial["MatchFound"] == "Y"
+    assert partial["MakeModelGenerated"] == "Y"
+    assert partial["ModelGenerated"] == "Y"
+    assert partial["master"]["MakeModel"] == "Voltas"
+    assert partial["master"]["MakeModelId"] is None
+    assert partial["master"]["Model"] == "2.0 Ton Inverter Cassette AC"
+    assert partial["master"]["ModelId"] is None
+    for key in ("AuditIndicator", "TrackingMethod", "AuditMethod", "Split"):
+        assert key not in partial["master"]
+        assert key not in partial

@@ -1,4 +1,6 @@
 .git*
+.cursor/
+.cursor/**
 .vscode
 .idea
 __azurite_db*__.json

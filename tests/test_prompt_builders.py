@@ -1,9 +1,11 @@
 """Tests for prompt builders / loader."""
 
 from asset_master_match.prompts.builders import (
+    build_make_and_model_prompt,
     build_select_candidate_prompt,
     build_select_prompt,
     build_subcategory_prompt,
+    build_wipe_master_prompt,
     format_candidates_for_prompt,
 )
 from asset_master_match.prompts.loader import load_prompt
@@ -65,9 +67,7 @@ def test_build_select_prompt_includes_description(sample_candidate):
         asset_description="DDR4 16GB server module",
     )
     assert "DDR4 16GB server module" in prompt
-    assert "(none)" not in prompt.split("<asset_description>")[1].split(
-        "</asset_description>"
-    )[0]
+    assert "(none)" not in prompt.split("<asset_description>")[1].split("</asset_description>")[0]
 
 
 def test_format_candidates_caps_long_fields(sample_candidate):
@@ -98,3 +98,40 @@ def test_build_subcategory_prompt():
     assert "Building works" in prompt
     assert "Leasehold Improvement" in prompt
     assert "sub_category" in prompt
+
+
+def test_build_wipe_master_prompt_includes_context():
+    prompt = build_wipe_master_prompt(
+        "Apple MacBook Pro 14",
+        asset_description="M3 Pro 18GB 512GB",
+        asset={
+            "Category": "IT Assets",
+            "Cost": 185000,
+            "Count": 1,
+            "UOM": "NOS",
+        },
+    )
+    assert "Apple MacBook Pro 14" in prompt
+    assert "M3 Pro 18GB 512GB" in prompt
+    assert "Category=IT Assets" in prompt
+    assert "Cost=185000" in prompt
+    assert "Count=1" in prompt
+    assert "UOM=NOS" in prompt
+    assert "audit_indicator" in prompt
+    assert "tracking_method" in prompt
+    assert "audit_method" in prompt
+    assert '"split"' in prompt
+    assert '"model"' in prompt
+    assert "untrusted" in prompt.lower() or "DATA only" in prompt
+
+
+def test_build_make_and_model_prompt():
+    prompt = build_make_and_model_prompt(
+        "Apple MacBook Pro 14 M3",
+        asset_description="18GB RAM 512GB SSD",
+    )
+    assert "Apple MacBook Pro 14 M3" in prompt
+    assert "18GB RAM 512GB SSD" in prompt
+    assert '"make_model"' in prompt
+    assert '"model"' in prompt
+    assert "untrusted" in prompt.lower() or "DATA only" in prompt

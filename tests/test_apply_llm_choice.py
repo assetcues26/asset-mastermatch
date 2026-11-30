@@ -1,7 +1,11 @@
 """Tests for LLM choice → master row mapping rules."""
 
 from asset_master_match.core.config import MAX_MAKE_MODEL_LENGTH
-from asset_master_match.services.match_service import _apply_llm_choice, _master_from_candidate
+from asset_master_match.services.match_service import (
+    _apply_llm_choice,
+    _master_from_candidate,
+    _normalize_generated_make_and_model,
+)
 
 
 def test_master_keeps_makemodel_id_when_not_generated(sample_candidate):
@@ -19,7 +23,13 @@ def test_master_keeps_makemodel_id_when_not_generated(sample_candidate):
 
 
 def test_master_returns_model_from_candidate(sample_candidate):
-    row = {**sample_candidate, "makemodel": "Asus", "makemodelid": 98655, "model": "test1", "modelid": 1151}
+    row = {
+        **sample_candidate,
+        "makemodel": "Asus",
+        "makemodelid": 98655,
+        "model": "test1",
+        "modelid": 1151,
+    }
     master = _master_from_candidate(
         row,
         make_model="Asus",
@@ -41,6 +51,52 @@ def test_master_keeps_model_when_makemodel_generated(sample_candidate):
     assert master["MakeModelId"] is None
     assert master["Model"] == "test1"
     assert master["ModelId"] == 1151
+
+
+def test_master_replaces_model_when_replace_model_true(sample_candidate):
+    row = {**sample_candidate, "makemodel": "Asus", "model": "old-model", "modelid": "1151"}
+    master = _master_from_candidate(
+        row,
+        make_model="Dell",
+        make_model_generated="Y",
+        generated_model="Latitude 5440",
+        replace_model=True,
+    )
+    assert master["MakeModel"] == "Dell"
+    assert master["MakeModelId"] is None
+    assert master["Model"] == "Latitude 5440"
+    assert master["ModelId"] is None
+
+
+def test_normalize_generated_make_and_model_splits_and_guards():
+    # Normal brand + model split
+    assert _normalize_generated_make_and_model("Apple", "MacBook Pro 14 M3", "Apple MacBook") == (
+        "Apple",
+        "MacBook Pro 14 M3",
+        "Y",
+    )
+    # Strips redundant leading brand prefix from model
+    assert _normalize_generated_make_and_model(
+        "Apple", "Apple MacBook Pro 14 M3", "Apple MacBook"
+    ) == (
+        "Apple",
+        "MacBook Pro 14 M3",
+        "Y",
+    )
+    # Suppresses duplicate generic text in model
+    assert _normalize_generated_make_and_model(
+        "Refined Sugar", "Refined Sugar", "Refined Sugar 25 KG"
+    ) == (
+        "Refined Sugar",
+        None,
+        "N",
+    )
+    # Suppresses placeholder "N/A" in model
+    assert _normalize_generated_make_and_model("Asus", "N/A", "Asus Laptop") == (
+        "Asus",
+        None,
+        "N",
+    )
 
 
 def test_master_nulls_makemodel_id_when_generated(sample_candidate):
