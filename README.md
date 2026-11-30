@@ -138,9 +138,8 @@ Config lives in `pyproject.toml` (`[tool.ruff]`, `[tool.pytest.ini_options]`).
 
 ### Echoed input fields
 
-Known keys are copied onto each result row when present:
-
-`AcquisitionDate`, `AssetNumber`, `SubNumber`, `AssetName`, `AssetDescription`, `AssetType`, `PlantLocation`, `AssetClass`, `AssetClassId`, `Category`, `CategoryId`, `Cost`, `Count`
+- **Always returned on every result row (`null` when omitted, echoed untouched as-is when provided):** `AssetId`, `StagingId` (also accepts case/spelling aliases such as `AssetID`, `StagingID`, `staggingID`).
+- **Copied onto each result row when present:** `AcquisitionDate`, `AssetNumber`, `SubNumber`, `AssetName`, `AssetDescription`, `AssetType`, `PlantLocation`, `AssetClass`, `AssetClassId`, `Category`, `CategoryId`, `Cost`, `Count`
 
 Any other caller fields on the asset object are also echoed (except duplicating top-level `CustomerId` from the group). `CustomerId` on each result comes from the request group / legacy body.
 
@@ -155,6 +154,8 @@ Flat `results` in input order. The body also includes `request_id` (the same id 
   "results": [
     {
       "CustomerId": 1299,
+      "AssetId": 5001,
+      "StagingId": null,
       "AcquisitionDate": "2024-01-15",
       "AssetNumber": "",
       "SubNumber": 0,

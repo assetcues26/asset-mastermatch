@@ -963,3 +963,44 @@ def test_matched_and_partial_make_model_rows_omit_wipe_only_fields(
     for key in ("AuditIndicator", "TrackingMethod", "AuditMethod", "Split"):
         assert key not in partial["master"]
         assert key not in partial
+
+
+def test_asset_id_and_staging_id_return_always_and_preserve_raw_values(
+    mock_embedding, mock_pinecone, sample_candidate
+):
+    mock_embedding()
+    mock_pinecone([sample_candidate])
+
+    # 1. Omitted -> always returned as None across matched and error rows
+    matched_omitted = match_one_asset(
+        {"AssetName": "hdd 8 gb ram"},
+        customer_id=1004,
+        request_id="id-omitted",
+    )
+    assert "AssetId" in matched_omitted and matched_omitted["AssetId"] is None
+    assert "StagingId" in matched_omitted and matched_omitted["StagingId"] is None
+
+    err_omitted = match_one_asset({}, customer_id=1004, request_id="id-err")
+    assert err_omitted["Error"] is True
+    assert "AssetId" in err_omitted and err_omitted["AssetId"] is None
+    assert "StagingId" in err_omitted and err_omitted["StagingId"] is None
+
+    # 2. Provided as int or string -> echoed back untouched
+    matched_exact = match_one_asset(
+        {"AssetId": 5001, "StagingId": "STG-00042", "AssetName": "hdd 8 gb ram"},
+        customer_id=1004,
+        request_id="id-exact",
+    )
+    assert matched_exact["AssetId"] == 5001 and isinstance(matched_exact["AssetId"], int)
+    assert matched_exact["StagingId"] == "STG-00042"
+
+    # 3. Alias spellings (AssetID / staggingID) -> mapped to AssetId / StagingId without duplicates
+    matched_alias = match_one_asset(
+        {"AssetID": "AST-99", "staggingID": 8801, "AssetName": "hdd 8 gb ram"},
+        customer_id=1004,
+        request_id="id-alias",
+    )
+    assert matched_alias["AssetId"] == "AST-99"
+    assert matched_alias["StagingId"] == 8801
+    assert "AssetID" not in matched_alias
+    assert "staggingID" not in matched_alias

@@ -73,6 +73,11 @@ INPUT_ECHO_KEYS = (
     "Count",
 )
 
+# Pass-through identifiers returned on every row as-is (null when omitted).
+_ASSET_ID_COMPACT_ALIASES = frozenset({"assetid"})
+_STAGING_ID_COMPACT_ALIASES = frozenset({"stagingid", "staggingid"})
+_ALL_PASSTHROUGH_ID_ALIASES = _ASSET_ID_COMPACT_ALIASES | _STAGING_ID_COMPACT_ALIASES
+
 MSG_FALLBACK_INDEX = "fallback_index"
 MSG_ASSET_NAME_REQUIRED = "AssetName is required"
 MSG_ASSET_NAME_TOO_LONG = "AssetName exceeds maximum length"
@@ -270,14 +275,40 @@ def _json_response(body: dict[str, Any], status: int = 200) -> func.HttpResponse
     )
 
 
+def _compact_key(key: Any) -> str:
+    return re.sub(r"[\s_]+", "", str(key)).casefold()
+
+
+def _extract_passthrough_id(
+    asset: dict[str, Any],
+    primary_key: str,
+    compact_aliases: frozenset[str],
+) -> Any:
+    """Return caller ID value untouched (no coercion/logic), or None when absent."""
+    if primary_key in asset:
+        return asset[primary_key]
+    for key, value in asset.items():
+        if _compact_key(key) in compact_aliases:
+            return value
+    return None
+
+
 def _echo_input(asset: dict[str, Any], customer_id: int) -> dict[str, Any]:
-    echoed: dict[str, Any] = {"CustomerId": customer_id}
+    echoed: dict[str, Any] = {
+        "CustomerId": customer_id,
+        "AssetId": _extract_passthrough_id(asset, "AssetId", _ASSET_ID_COMPACT_ALIASES),
+        "StagingId": _extract_passthrough_id(asset, "StagingId", _STAGING_ID_COMPACT_ALIASES),
+    }
     for key in INPUT_ECHO_KEYS:
         if key in asset:
             echoed[key] = asset[key]
-    # Preserve any extra caller fields without inventing names.
+    # Preserve any extra caller fields without inventing names or duplicating ID aliases.
     for key, value in asset.items():
-        if key not in echoed and key not in _RESERVED_RESULT_KEYS:
+        if (
+            key not in echoed
+            and key not in _RESERVED_RESULT_KEYS
+            and _compact_key(key) not in _ALL_PASSTHROUGH_ID_ALIASES
+        ):
             echoed[key] = value
     return echoed
 
