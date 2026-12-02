@@ -62,6 +62,11 @@ Use `Cost` / `Count` from `<asset_context>` when provided; when cost is absent, 
 - Set `split` = `"N"` for bulk, continuous, by-measure, consumable, intangible, or civil/service items that are NEVER split unit-by-unit:
   - Examples: sugar/food/chemicals in KG, steel/cement/sand by KG/MT/ton, wire/cable/pipe by the metre/foot, fuel/oil/paint by the litre, tiles/flooring by sq.ft/sq.m, loose fasteners (screws, nuts, bolts), stationery, software licences, civil/building/contract works (`"Building works"`, `"General Contract Works"`), salaries, or service fees.
 
+## 4. Mapped Category Selection (`mapped_category_index`)
+- If `<mapped_categories>` lists numbered categories mapped under the caller's `AssetClass` (not `(none)`), pick the `1..M` index of the best fitting mapped category for this asset (`mapped_category_index`), or `1` if unsure.
+- If `<mapped_categories>` is `(none)`, set `mapped_category_index` to `null`.
+- All generated values (`make_model`, `model`) MUST stay consistent with the caller's `AssetClass` / `Category` hierarchy in `<asset_context>`.
+
 ## AssetName
 <asset_name>
 {asset_name}
@@ -77,11 +82,17 @@ Use `Cost` / `Count` from `<asset_context>` when provided; when cost is absent, 
 {asset_context}
 </asset_context>
 
+## MappedCategoriesUnderAssetClass
+<mapped_categories>
+{mapped_categories}
+</mapped_categories>
+
 ## Response format
 Return ONLY valid JSON (no markdown fences):
 {{
   "make_model": "<brand/manufacturer name, or concise product name when unbranded>",
   "model": "<product model without brand, or null>",
+  "mapped_category_index": <integer 1..M when mapped_categories provided, else null>,
   "audit_indicator": "Yes" | "No" | "Not defined",
   "tracking_method": "Manual Tracking" | "Passive Tracking" | "Active Tracking" | null,
   "audit_method": "Manual Audit" | "Title Deed Verification" | "Self Certification" | "Barcode Audit" | "RFID Audit" | "GPS" | "RTLS" | "End Point Management" | null,

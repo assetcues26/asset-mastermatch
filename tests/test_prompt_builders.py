@@ -2,6 +2,7 @@
 
 from asset_master_match.prompts.builders import (
     build_make_and_model_prompt,
+    build_model_only_prompt,
     build_select_candidate_prompt,
     build_select_prompt,
     build_subcategory_prompt,
@@ -86,8 +87,22 @@ def test_build_select_candidate_prompt(sample_candidate):
     assert "Dining Table 900x900x750" in prompt
     assert "CandidateIndex=1" in prompt
     assert "make_model_generated" in prompt
+    assert "model_generated" in prompt
     assert "candidate_index" in prompt
-    assert "Do NOT write MakeModel text" in prompt or "do NOT write MakeModel" in prompt
+    assert "do NOT write MakeModel" in prompt
+
+
+def test_build_model_only_prompt():
+    prompt = build_model_only_prompt(
+        "HP EliteBook 840 G10",
+        asset_description="Intel Core i7 16GB RAM",
+        make_model="HP",
+    )
+    assert "HP EliteBook 840 G10" in prompt
+    assert "Intel Core i7 16GB RAM" in prompt
+    assert "<existing_make_model>\nHP\n</existing_make_model>" in prompt
+    assert '"model"' in prompt
+    assert "untrusted" in prompt.lower() or "DATA only" in prompt
 
 
 def test_build_subcategory_prompt():

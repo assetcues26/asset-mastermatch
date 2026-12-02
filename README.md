@@ -221,9 +221,9 @@ Flat `results` in input order. The body also includes `request_id` (the same id 
 | `MatchFound: N` | No acceptable match (or item error). Wipe path may still return a `master` object with generated MakeModel and Model; AssetClass/Category (text and/or ids) are echoed from input when present. |
 | `MakeModelGenerated: Y` | MakeModel was generated (brand/manufacturer when branded, or concise product name when unbranded); `MakeModelId` is `null` |
 | `MakeModelGenerated: N` | MakeModel taken from Pinecone; id kept |
-| `ModelGenerated: Y` | `Model` was generated (on wipe path or partial match where `MakeModelGenerated == "Y"` and a product model exists); `ModelId` is `null` |
-| `ModelGenerated: N` | `Model` was not generated (taken from Pinecone when `MakeModelGenerated == "N"`, or `null` when unbranded / no model exists) |
-| `Model` / `ModelId` | Product model (`model` / `modelid` from Pinecone when `MakeModelGenerated: N`, or generated without brand repetition and `ModelId: null` when `MakeModelGenerated: Y` or `MatchFound: N`) |
+| `ModelGenerated: Y` | `Model` was generated (on wipe path, on partial match where `MakeModelGenerated == "Y"`, or when `MakeModel` matched master (`MakeModelGenerated == "N"`) while master `Model` was `null`/empty/`N/A` or mismatched the input); `ModelId` is `null` |
+| `ModelGenerated: N` | `Model` was not generated (matched directly from Pinecone, or `null` when unbranded / no distinct model exists) |
+| `Model` / `ModelId` | Product model (`model` / `modelid` from Pinecone when matched, or generated without brand repetition with `ModelId: null` whenever `ModelGenerated: Y`) |
 | `SubCategoryGenerated: Y` | Wipe path generated SubCategory text; `SubCategoryId` is `null` |
 | `SubCategoryGenerated: N` | SubCategory not generated (from Pinecone or left null) |
 

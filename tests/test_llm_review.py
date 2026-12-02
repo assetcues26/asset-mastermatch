@@ -185,9 +185,7 @@ def test_llm_review_path_c_generates_when_make_model_na(
     assert [c["stage"] for c in calls] == ["select", "generate"]
 
 
-def test_wipe_generates_subcategory_when_enabled(
-    mock_embedding, mock_pinecone, monkeypatch
-):
+def test_wipe_generates_subcategory_when_enabled(mock_embedding, mock_pinecone, monkeypatch):
     monkeypatch.setattr(
         "asset_master_match.services.match_service.ENABLE_LLM_REVIEW",
         False,
@@ -225,9 +223,7 @@ def test_wipe_generates_subcategory_when_enabled(
     assert len(calls) == 2
 
 
-def test_wipe_skips_subcategory_when_disabled(
-    mock_embedding, mock_pinecone, mock_llm, monkeypatch
-):
+def test_wipe_skips_subcategory_when_disabled(mock_embedding, mock_pinecone, mock_llm, monkeypatch):
     monkeypatch.setattr(
         "asset_master_match.services.match_service.ENABLE_SUBCATEGORY_GENERATION",
         False,
@@ -244,3 +240,103 @@ def test_wipe_skips_subcategory_when_disabled(
     assert result["MakeModelGenerated"] == "Y"
     assert result["SubCategoryGenerated"] == "N"
     assert result["master"]["SubCategory"] is None
+
+
+def test_llm_review_generates_model_only_when_master_model_missing(
+    mock_embedding, mock_pinecone, monkeypatch, sample_candidate
+):
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.ENABLE_LLM_REVIEW",
+        True,
+    )
+    mock_embedding()
+    row = {
+        **sample_candidate,
+        "makemodel": "HP",
+        "makemodelid": 2626,
+        "model": None,
+        "modelid": None,
+        "score": 0.90,
+    }
+    mock_pinecone([row])
+    stages: list[str] = []
+
+    def _llm(prompt, request_id=""):
+        if "candidate_index" in prompt and "Candidates" in prompt:
+            stages.append("select")
+            return {
+                "candidate_index": 1,
+                "make_model_generated": "N",
+                "model_generated": "Y",
+            }
+        stages.append("model_only")
+        assert "<existing_make_model>" in prompt
+        return {"model": "HP EliteBook 840 G10"}  # leading HP must be stripped
+
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_json",
+        _llm,
+    )
+    result = match_one_asset(
+        {"AssetName": "HP EliteBook 840 G10"},
+        customer_id=1158,
+        request_id="llm-model-null",
+    )
+    assert result["MatchFound"] == "Y"
+    assert result["MakeModelGenerated"] == "N"
+    assert result["ModelGenerated"] == "Y"
+    assert result["master"]["MakeModel"] == "HP"
+    assert result["master"]["MakeModelId"] == 2626
+    assert result["master"]["Model"] == "EliteBook 840 G10"
+    assert result["master"]["ModelId"] is None
+    assert stages == ["select", "model_only"]
+
+
+def test_llm_review_generates_model_only_when_master_model_mismatches(
+    mock_embedding, mock_pinecone, monkeypatch, sample_candidate
+):
+    """Even if LLM says model_generated=N, a mismatched catalog Model triggers replacement."""
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.ENABLE_LLM_REVIEW",
+        True,
+    )
+    mock_embedding()
+    row = {
+        **sample_candidate,
+        "makemodel": "Apple",
+        "makemodelid": 101,
+        "model": "MacBook Air M1",
+        "modelid": 405,
+        "score": 0.89,
+    }
+    mock_pinecone([row])
+    stages: list[str] = []
+
+    def _llm(prompt, request_id=""):
+        if "candidate_index" in prompt and "Candidates" in prompt:
+            stages.append("select")
+            return {
+                "candidate_index": 1,
+                "make_model_generated": "N",
+                "model_generated": "N",  # deterministic mismatch check still catches Air M1 vs Pro 16 M3
+            }
+        stages.append("model_only")
+        return {"model": "MacBook Pro 16 M3"}
+
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_json",
+        _llm,
+    )
+    result = match_one_asset(
+        {"AssetName": "Apple MacBook Pro 16 M3"},
+        customer_id=1072,
+        request_id="llm-model-mismatch",
+    )
+    assert result["MatchFound"] == "Y"
+    assert result["MakeModelGenerated"] == "N"
+    assert result["ModelGenerated"] == "Y"
+    assert result["master"]["MakeModel"] == "Apple"
+    assert result["master"]["MakeModelId"] == 101
+    assert result["master"]["Model"] == "MacBook Pro 16 M3"
+    assert result["master"]["ModelId"] is None
+    assert stages == ["select", "model_only"]

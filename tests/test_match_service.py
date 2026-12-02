@@ -507,12 +507,14 @@ def test_match_one_master_follows_top_score(
         **sample_candidate,
         "makemodel": "Linear Workstation Small",
         "makemodelid": 1003,
+        "model": "1200x650",
+        "modelid": 501,
         "score": 0.91,
     }
     mock_pinecone([low, high])
 
     def _boom(*_a, **_k):
-        raise AssertionError("llm should not run for a real make model")
+        raise AssertionError("llm should not run when MakeModel and Model both match master")
 
     monkeypatch.setattr("asset_master_match.services.match_service.generate_json", _boom)
     result = match_one_asset(
@@ -521,8 +523,11 @@ def test_match_one_master_follows_top_score(
         request_id="stable",
     )
     assert result["MakeModelGenerated"] == "N"
+    assert result["ModelGenerated"] == "N"
     assert result["master"]["MakeModel"] == "Linear Workstation Small"
     assert result["master"]["MakeModelId"] == 1003
+    assert result["master"]["Model"] == "1200x650"
+    assert result["master"]["ModelId"] == 501
 
 
 def test_batch_partial_failure(
@@ -1004,3 +1009,288 @@ def test_asset_id_and_staging_id_return_always_and_preserve_raw_values(
     assert matched_alias["StagingId"] == 8801
     assert "AssetID" not in matched_alias
     assert "staggingID" not in matched_alias
+
+
+def test_match_one_generates_model_only_when_master_model_null_or_na(
+    mock_embedding, mock_pinecone, mock_llm, sample_candidate
+):
+    mock_embedding()
+    # 1. Master Model is None (e.g. HP in catalog with no model row)
+    mock_pinecone(
+        [{**sample_candidate, "makemodel": "HP", "makemodelid": 2626, "model": None, "score": 0.9}]
+    )
+    mock_llm({"model": "HP EliteBook 840 G10"})  # leading "HP " stripped
+    res_null = match_one_asset(
+        {"AssetName": "HP EliteBook 840 G10"},
+        customer_id=1158,
+        request_id="model-null",
+    )
+    assert res_null["MatchFound"] == "Y"
+    assert res_null["MakeModelGenerated"] == "N"
+    assert res_null["ModelGenerated"] == "Y"
+    assert res_null["master"]["MakeModel"] == "HP"
+    assert res_null["master"]["MakeModelId"] == 2626
+    assert res_null["master"]["Model"] == "EliteBook 840 G10"
+    assert res_null["master"]["ModelId"] is None
+    for key in ("AuditIndicator", "TrackingMethod", "AuditMethod", "Split"):
+        assert key not in res_null["master"]
+
+    # 2. Master Model is explicit placeholder "N/A"
+    mock_pinecone(
+        [
+            {
+                **sample_candidate,
+                "makemodel": "Dell",
+                "makemodelid": 1487,
+                "model": "N/A",
+                "modelid": 99,
+                "score": 0.88,
+            }
+        ]
+    )
+    mock_llm({"model": "Latitude 5440"})
+    res_na = match_one_asset(
+        {"AssetName": "Dell Latitude 5440 Laptop"},
+        customer_id=1158,
+        request_id="model-na",
+    )
+    assert res_na["MatchFound"] == "Y"
+    assert res_na["MakeModelGenerated"] == "N"
+    assert res_na["ModelGenerated"] == "Y"
+    assert res_na["master"]["MakeModel"] == "Dell"
+    assert res_na["master"]["MakeModelId"] == 1487
+    assert res_na["master"]["Model"] == "Latitude 5440"
+    assert res_na["master"]["ModelId"] is None
+
+
+def test_match_one_generates_model_only_when_master_model_mismatches_input(
+    mock_embedding, mock_pinecone, mock_llm, sample_candidate
+):
+    mock_embedding()
+    # 1. Input has a different model (MacBook Pro 16 M3 vs catalog MacBook Air M1)
+    mock_pinecone(
+        [
+            {
+                **sample_candidate,
+                "makemodel": "Apple",
+                "makemodelid": 101,
+                "model": "MacBook Air M1",
+                "modelid": 405,
+                "score": 0.87,
+            }
+        ]
+    )
+    mock_llm({"model": "MacBook Pro 16 M3"})
+    res_diff = match_one_asset(
+        {"AssetName": "Apple MacBook Pro 16 M3"},
+        customer_id=1072,
+        request_id="model-diff",
+    )
+    assert res_diff["MatchFound"] == "Y"
+    assert res_diff["MakeModelGenerated"] == "N"
+    assert res_diff["ModelGenerated"] == "Y"
+    assert res_diff["master"]["MakeModel"] == "Apple"
+    assert res_diff["master"]["MakeModelId"] == 101
+    assert res_diff["master"]["Model"] == "MacBook Pro 16 M3"
+    assert res_diff["master"]["ModelId"] is None
+
+    # 2. Input is brand-only ("Asus Laptop") against catalog Model "VivoBook 14" -> clears wrong model
+    mock_pinecone(
+        [
+            {
+                **sample_candidate,
+                "makemodel": "Asus",
+                "makemodelid": 98655,
+                "model": "VivoBook 14",
+                "modelid": 1151,
+                "score": 0.86,
+            }
+        ]
+    )
+    mock_llm({"model": None})
+    res_brand_only = match_one_asset(
+        {"AssetName": "Asus Laptop"},
+        customer_id=1072,
+        request_id="model-brand-only",
+    )
+    assert res_brand_only["MatchFound"] == "Y"
+    assert res_brand_only["MakeModelGenerated"] == "N"
+    assert res_brand_only["ModelGenerated"] == "N"
+    assert res_brand_only["master"]["MakeModel"] == "Asus"
+    assert res_brand_only["master"]["MakeModelId"] == 98655
+    assert res_brand_only["master"]["Model"] is None
+    assert res_brand_only["master"]["ModelId"] is None
+
+
+def test_never_recommends_outside_caller_asset_class_or_category(
+    mock_embedding, mock_pinecone, mock_llm, sample_candidate
+):
+    """Even a 0.99 hit under another AssetClass/Category is rejected; generates under user's input."""
+    mock_embedding()
+    other_class_hit = {
+        **sample_candidate,
+        "customerid": 1158,
+        "assetclass": "CWIP - Computer Hardware and Software",
+        "assetclassid": 1045,
+        "category": "IT Assets",
+        "categoryid": 1000,
+        "subcategory": "Laptop",
+        "subcategoryid": 2001,
+        "makemodel": "Dell Latitude 5440",
+        "makemodelid": 5001,
+        "score": 0.99,
+    }
+    mock_pinecone([other_class_hit])
+    mock_llm({"make_model": "Dell", "model": "Latitude 5440"})
+
+    result = match_one_asset(
+        {
+            "AssetName": "Dell Latitude 5440 Laptop",
+            "AssetClass": "Furniture & Fixture",
+            "Category": "Furniture",
+        },
+        customer_id=1158,
+        request_id="strict-class",
+    )
+    assert result["MatchFound"] == "N"
+    assert result["master"]["AssetClass"] == "Furniture & Fixture"
+    assert result["master"]["Category"] == "Furniture"
+    assert result["master"]["AssetClassId"] is None
+    assert result["master"]["CategoryId"] is None
+    assert result["master"]["SubCategoryId"] is None
+    assert result["master"]["MakeModel"] == "Dell"
+    assert result["master"]["Model"] == "Latitude 5440"
+
+
+def test_no_category_given_rejects_other_subcategory_and_generates_under_mapped_category(
+    mock_embedding, mock_pinecone, monkeypatch
+):
+    """When Category is omitted and only other SubCategories exist under AssetClass,
+    do NOT recommend the wrong SubCategory — generate under AssetClass's mapped Category.
+    """
+    monkeypatch.setattr(match_service, "ENABLE_LLM_REVIEW", True)
+    monkeypatch.setattr(match_service, "ENABLE_SUBCATEGORY_GENERATION", True)
+    mock_embedding()
+    furniture_rows = [
+        {
+            "_id": "1158_table",
+            "customerid": 1158,
+            "assetclass": "Furniture & Fixture",
+            "assetclassid": 1002,
+            "category": "Furniture",
+            "categoryid": 1001,
+            "subcategory": "Table",
+            "subcategoryid": 1000,
+            "makemodel": "Decoration Black Table",
+            "makemodelid": 3456,
+            "model": "",
+            "score": 0.76,
+        },
+        {
+            "_id": "1158_puffy",
+            "customerid": 1158,
+            "assetclass": "Furniture & Fixture",
+            "assetclassid": 1002,
+            "category": "Furniture",
+            "categoryid": 1001,
+            "subcategory": "Puffies",
+            "subcategoryid": 1348,
+            "makemodel": "Round Puffy Blue colour",
+            "makemodelid": 2727,
+            "model": "",
+            "score": 0.68,
+        },
+    ]
+    mock_pinecone(furniture_rows)
+    seen_subcat_prompts: list[str] = []
+
+    def _llm(prompt, request_id=""):
+        if "candidate_index" in prompt and "Candidates" in prompt:
+            return {"candidate_index": 0, "make_model_generated": "N", "model_generated": "N"}
+        if "sub_category" in prompt and "<asset_class>" in prompt:
+            seen_subcat_prompts.append(prompt)
+            return {"sub_category": "Executive Chair"}
+        return {
+            "make_model": "Featherlite",
+            "model": "Liberate High Back",
+            "audit_indicator": "Yes",
+            "tracking_method": "Passive Tracking",
+            "audit_method": "Barcode Audit",
+            "split": "Y",
+        }
+
+    monkeypatch.setattr(match_service, "generate_json", _llm)
+    result = match_one_asset(
+        {
+            "AssetClass": "Furniture & Fixture",
+            "AssetName": "Featherlite Liberate High Back Chair",
+        },
+        customer_id=1158,
+        request_id="chair-under-furniture",
+    )
+    assert result["MatchFound"] == "N"
+    assert result["MakeModelGenerated"] == "Y"
+    assert result["ModelGenerated"] == "Y"
+    assert result["SubCategoryGenerated"] == "Y"
+    master = result["master"]
+    # Resolved AssetClassId + mapped Category/CategoryId from Furniture & Fixture hierarchy!
+    assert master["AssetClass"] == "Furniture & Fixture"
+    assert master["AssetClassId"] == 1002
+    assert master["Category"] == "Furniture"
+    assert master["CategoryId"] == 1001
+    assert master["SubCategory"] == "Executive Chair"
+    assert master["SubCategoryId"] is None
+    assert master["MakeModel"] == "Featherlite"
+    assert master["MakeModelId"] is None
+    assert master["Model"] == "Liberate High Back"
+    assert master["ModelId"] is None
+    assert seen_subcat_prompts
+    assert "<asset_class>\nFurniture & Fixture\n</asset_class>" in seen_subcat_prompts[0]
+    assert "<category>\nFurniture\n</category>" in seen_subcat_prompts[0]
+
+
+def test_rescues_makemodel_record_when_catalog_model_is_missing_and_score_borderline(
+    mock_embedding, mock_pinecone, monkeypatch
+):
+    """2-letter / brand-only MakeModel ('HP' / 'MARUTI SUZUKI') with empty Model is rescued at 0.58."""
+    monkeypatch.setattr(match_service, "ENABLE_LLM_REVIEW", False)
+    mock_embedding()
+    hp_printer_row = {
+        "_id": "1158_hp_printer",
+        "customerid": 1158,
+        "assetclass": "Office Equipment",
+        "assetclassid": 1000,
+        "category": "Office Equipment",
+        "categoryid": 1006,
+        "subcategory": "Printer",
+        "subcategoryid": 1500,
+        "makemodel": "HP",
+        "makemodelid": 2626,
+        "model": "",
+        "score": 0.58,  # below 0.64 because catalog Model is empty, but MakeModel='HP' + SubCategory='Printer' match!
+    }
+    mock_pinecone([hp_printer_row])
+    monkeypatch.setattr(
+        match_service,
+        "generate_json",
+        lambda *_a, **_k: {"model": "Color LaserJet Enterprise Flow MFP M681f"},
+    )
+    result = match_one_asset(
+        {
+            "AssetClass": "Office Equipment",
+            "AssetName": "HP Color LaserJet Enterprise Flow MFP M681f Printer",
+        },
+        customer_id=1158,
+        request_id="hp-rescue",
+    )
+    assert result["MatchFound"] == "Y"
+    assert result["MakeModelGenerated"] == "N"
+    assert result["ModelGenerated"] == "Y"
+    assert result["master"]["AssetClassId"] == 1000
+    assert result["master"]["CategoryId"] == 1006
+    assert result["master"]["SubCategory"] == "Printer"
+    assert result["master"]["SubCategoryId"] == 1500
+    assert result["master"]["MakeModel"] == "HP"
+    assert result["master"]["MakeModelId"] == 2626
+    assert result["master"]["Model"] == "Color LaserJet Enterprise Flow MFP M681f"
+    assert result["master"]["ModelId"] is None

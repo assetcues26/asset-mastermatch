@@ -71,10 +71,15 @@ def build_select_candidate_prompt(
 def build_subcategory_prompt(
     asset_name: str,
     asset_description: str = "",
+    *,
+    asset_class: str = "",
+    category: str = "",
 ) -> str:
     desc = _field(asset_description, MAX_PROMPT_FIELD_LENGTH)
     return load_prompt(
         "recommend_subcategory.md",
+        asset_class=_field(asset_class, MAX_PROMPT_FIELD_LENGTH) or "(none)",
+        category=_field(category, MAX_PROMPT_FIELD_LENGTH) or "(none)",
         asset_name=_field(asset_name, MAX_ASSET_NAME_LENGTH) or "(empty)",
         asset_description=desc or "(none)",
     )
@@ -88,6 +93,22 @@ def build_make_and_model_prompt(
     desc = _field(asset_description, MAX_PROMPT_FIELD_LENGTH)
     return load_prompt(
         "generate_make_and_model.md",
+        asset_name=_field(asset_name, MAX_ASSET_NAME_LENGTH) or "(empty)",
+        asset_description=desc or "(none)",
+    )
+
+
+def build_model_only_prompt(
+    asset_name: str,
+    asset_description: str = "",
+    *,
+    make_model: str = "",
+) -> str:
+    """Model-only prompt when MakeModel matched master but Model is missing or mismatched."""
+    desc = _field(asset_description, MAX_PROMPT_FIELD_LENGTH)
+    return load_prompt(
+        "generate_model_only.md",
+        make_model=_field(make_model, MAX_PROMPT_FIELD_LENGTH) or "(none)",
         asset_name=_field(asset_name, MAX_ASSET_NAME_LENGTH) or "(empty)",
         asset_description=desc or "(none)",
     )
@@ -116,12 +137,22 @@ def build_wipe_master_prompt(
     asset_description: str = "",
     *,
     asset: Mapping[str, Any] | None = None,
+    mapped_categories: list[tuple[int | None, str]] | None = None,
 ) -> str:
     """Wipe-path prompt: MakeModel + AuditIndicator + TrackingMethod + AuditMethod + Split."""
     desc = _field(asset_description, MAX_PROMPT_FIELD_LENGTH)
+    if mapped_categories:
+        cat_lines = [
+            f"{idx}: {_field(cat_name, MAX_PROMPT_FIELD_LENGTH)} (CategoryId={cat_id})"
+            for idx, (cat_id, cat_name) in enumerate(mapped_categories, start=1)
+        ]
+        mapped_str = "\n".join(cat_lines)
+    else:
+        mapped_str = "(none)"
     return load_prompt(
         "generate_wipe_master.md",
         asset_name=_field(asset_name, MAX_ASSET_NAME_LENGTH) or "(empty)",
         asset_description=desc or "(none)",
         asset_context=format_asset_context_for_prompt(asset),
+        mapped_categories=mapped_str,
     )

@@ -33,6 +33,62 @@ def texts_match(a: Any, b: Any) -> bool:
     return normalize_text(a).casefold() == normalize_text(b).casefold()
 
 
+def normalize_hierarchy_label(value: Any) -> str:
+    """Canonicalize AssetClass / Category / SubCategory labels for case/punctuation-safe matching."""
+    if value is None or isinstance(value, bool):
+        return ""
+    text = str(value).replace("&", " and ")
+    text = re.sub(r"[^a-zA-Z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def hierarchy_labels_match(a: Any, b: Any) -> bool:
+    """True when two non-empty hierarchy labels represent the same class/category/subcategory."""
+    na = normalize_hierarchy_label(a)
+    nb = normalize_hierarchy_label(b)
+    return bool(na and nb and na == nb)
+
+
+def pinecone_text_variants(value: Any, *, max_variants: int = 16) -> list[str]:
+    """Generate common casing, trailing-dot, and '&'/'and' variants for Pinecone ``$in`` filters."""
+    raw = safe_str(value)
+    if not raw:
+        return []
+    collapsed = normalize_text(raw)
+    no_dot = collapsed.rstrip(".").strip()
+    bases: list[str] = []
+    for seed in (raw, collapsed, no_dot):
+        if seed and seed not in bases:
+            bases.append(seed)
+        if "&" in seed:
+            swapped = re.sub(r"\s*&\s*", " and ", seed)
+            if swapped not in bases:
+                bases.append(swapped)
+        elif re.search(r"\band\b", seed, flags=re.IGNORECASE):
+            swapped = re.sub(r"\s+\band\b\s+", " & ", seed, flags=re.IGNORECASE)
+            if swapped not in bases:
+                bases.append(swapped)
+
+    out: list[str] = []
+
+    def _add(candidate: str) -> None:
+        if candidate and candidate not in out and len(out) < max_variants:
+            out.append(candidate)
+
+    for base in bases:
+        _add(base)
+        _add(base.upper())
+        _add(base.lower())
+        _add(base.title())
+    for base in bases:
+        clean = base.rstrip(".").strip()
+        if clean:
+            _add(f"{clean}.")
+            _add(f"{clean.upper()}.")
+            _add(f"{clean.title()}.")
+    return out
+
+
 def safe_str(value: Any) -> str | None:
     if value is None:
         return None
