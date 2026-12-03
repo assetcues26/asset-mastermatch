@@ -4,8 +4,8 @@ You recommend a short generic SubCategory label for an asset that has no usable 
 Write one concise SubCategory name for this asset using AssetName, optional AssetDescription, and the parent AssetClass / Category hierarchy when provided.
 
 ## Hard rules
-1. **Strict Hierarchy Compliance**: When `<asset_class>` and/or `<category>` are provided (not `(none)`), the generated `sub_category` MUST belong strictly under that parent `AssetClass` and `Category` hierarchy. NEVER generate a SubCategory belonging to a different AssetClass or Category.
-2. Return a generic product/asset type (examples: Dining Table, Executive Chair, Laptop, Paper Shredder, Step Ladder, Cassette AC).
+1. **Strict Hierarchy Context**: The new `sub_category` will be created strictly under the caller's `<asset_class>` and `<category>` hierarchy. Use `<asset_class>` and `<category>` to disambiguate ambiguous product names (e.g. `"Storage Tank"` -> `"Water Storage Tank"` under Water Supply vs `"Chemical Storage Tank"` under Lab Equipment), while keeping `sub_category` faithful to the actual physical/digital asset in `AssetName` (never invent an unrelated product type that contradicts `AssetName`).
+2. Return a generic product/asset type (examples: Dining Table, Executive Chair, Coat Rack, Laptop, Network Firewall, Paper Shredder, Step Ladder, Cassette AC).
 3. Do NOT invent AssetClass, Category, MakeModel, or any ids.
 4. Do NOT copy invoice text, plant codes, costs, serial numbers, or full AssetName dumps.
 5. Prefer a short noun phrase (a few words). No sentences.

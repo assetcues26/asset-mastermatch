@@ -33,13 +33,71 @@ def texts_match(a: Any, b: Any) -> bool:
     return normalize_text(a).casefold() == normalize_text(b).casefold()
 
 
+_HIERARCHY_INVARIANT_WORDS = frozenset(
+    {
+        "ups",
+        "gps",
+        "pos",
+        "cms",
+        "ims",
+        "cssd",
+        "apst",
+        "others",
+        "series",
+        "species",
+        "chassis",
+        "works",
+        "goods",
+        "premises",
+        "glass",
+        "wireless",
+        "stainless",
+        "business",
+        "process",
+        "access",
+        "express",
+        "address",
+        "mattress",
+        "compress",
+        "apparatus",
+        "status",
+    }
+)
+_SHORT_PLURALS = {
+    "cars": "car",
+    "vans": "van",
+    "fans": "fan",
+    "beds": "bed",
+    "leds": "led",
+    "pcs": "pc",
+    "acs": "ac",
+}
+
+
+def singularize_hierarchy_token(token: str) -> str:
+    """Normalize common plural nouns in AssetClass/Category/SubCategory tokens."""
+    tok = token.strip().casefold()
+    if not tok or tok in _HIERARCHY_INVARIANT_WORDS:
+        return tok
+    if tok in _SHORT_PLURALS:
+        return _SHORT_PLURALS[tok]
+    if len(tok) >= 6 and tok.endswith("ies"):
+        return f"{tok[:-3]}y"
+    if len(tok) >= 6 and tok.endswith(("ches", "shes", "xes", "zes")):
+        return tok[:-2]
+    if len(tok) >= 5 and tok.endswith("s") and not tok.endswith(("ss", "us", "is", "os")):
+        return tok[:-1]
+    return tok
+
+
 def normalize_hierarchy_label(value: Any) -> str:
-    """Canonicalize AssetClass / Category / SubCategory labels for case/punctuation-safe matching."""
+    """Canonicalize AssetClass / Category / SubCategory labels for case/punctuation/plural-safe matching."""
     if value is None or isinstance(value, bool):
         return ""
     text = str(value).replace("&", " and ")
     text = re.sub(r"[^a-zA-Z0-9]+", " ", text)
-    return re.sub(r"\s+", " ", text).strip().casefold()
+    raw_tokens = re.sub(r"\s+", " ", text).strip().casefold().split()
+    return " ".join(singularize_hierarchy_token(tok) for tok in raw_tokens if tok)
 
 
 def hierarchy_labels_match(a: Any, b: Any) -> bool:
@@ -49,25 +107,71 @@ def hierarchy_labels_match(a: Any, b: Any) -> bool:
     return bool(na and nb and na == nb)
 
 
-def pinecone_text_variants(value: Any, *, max_variants: int = 16) -> list[str]:
-    """Generate common casing, trailing-dot, and '&'/'and' variants for Pinecone ``$in`` filters."""
+def _toggle_trailing_plural(text: str) -> str | None:
+    """Flip trailing noun between singular and plural (e.g. 'Office Equipment' <-> 'Office Equipments')."""
+    m = re.match(r"^(.*?)([A-Za-z]{4,})(\.?)$", text)
+    if not m:
+        return None
+    prefix, word, dot = m.groups()
+    low = word.casefold()
+    if low in _HIERARCHY_INVARIANT_WORDS:
+        return None
+    if low.endswith("ies") and len(word) >= 6:
+        stem = word[:-3]
+        rep = f"{stem}Y" if word.isupper() else f"{stem}y"
+        return f"{prefix}{rep}{dot}"
+    if low.endswith("y") and len(word) >= 5 and low[-2] not in "aeiou":
+        stem = word[:-1]
+        rep = f"{stem}IES" if word.isupper() else f"{stem}ies"
+        return f"{prefix}{rep}{dot}"
+    if low.endswith(("ches", "shes", "xes")) and len(word) >= 6:
+        return f"{prefix}{word[:-2]}{dot}"
+    if low.endswith(("ch", "sh", "x")) and len(word) >= 4:
+        rep = f"{word}ES" if word.isupper() else f"{word}es"
+        return f"{prefix}{rep}{dot}"
+    if low.endswith("s") and not low.endswith(("ss", "us", "is", "os")):
+        return f"{prefix}{word[:-1]}{dot}"
+    if not low.endswith("s"):
+        rep = f"{word}S" if word.isupper() else f"{word}s"
+        return f"{prefix}{rep}{dot}"
+    return None
+
+
+def pinecone_text_variants(value: Any, *, max_variants: int = 32) -> list[str]:
+    """Generate casing, trailing-dot, '&'/'and', hyphen, and plural variants for Pinecone ``$in``."""
     raw = safe_str(value)
     if not raw:
         return []
     collapsed = normalize_text(raw)
     no_dot = collapsed.rstrip(".").strip()
+    seeds: list[str] = []
+    for s in (raw, collapsed, no_dot):
+        if s and s not in seeds:
+            seeds.append(s)
+
     bases: list[str] = []
-    for seed in (raw, collapsed, no_dot):
-        if seed and seed not in bases:
-            bases.append(seed)
+
+    def _push_base(candidate: str) -> None:
+        if candidate and candidate not in bases:
+            bases.append(candidate)
+
+    for seed in seeds:
+        _push_base(seed)
         if "&" in seed:
-            swapped = re.sub(r"\s*&\s*", " and ", seed)
-            if swapped not in bases:
-                bases.append(swapped)
+            _push_base(re.sub(r"\s*&\s*", " & ", seed))
+            _push_base(re.sub(r"\s*&\s*", "&", seed))
+            _push_base(re.sub(r"\s*&\s*", " and ", seed))
         elif re.search(r"\band\b", seed, flags=re.IGNORECASE):
-            swapped = re.sub(r"\s+\band\b\s+", " & ", seed, flags=re.IGNORECASE)
-            if swapped not in bases:
-                bases.append(swapped)
+            _push_base(re.sub(r"\s+\band\b\s+", " & ", seed, flags=re.IGNORECASE))
+            _push_base(re.sub(r"\s+\band\b\s+", "&", seed, flags=re.IGNORECASE))
+        if "-" in seed:
+            _push_base(re.sub(r"\s*-\s*", " - ", seed))
+            _push_base(re.sub(r"\s*-\s*", "-", seed))
+
+    for base in list(bases):
+        toggled = _toggle_trailing_plural(base)
+        if toggled:
+            _push_base(toggled)
 
     out: list[str] = []
 
