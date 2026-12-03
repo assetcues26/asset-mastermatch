@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -53,10 +54,13 @@ from asset_master_match.utils.debug_match_log import maybe_log_match
 from asset_master_match.utils.helpers import (
     build_embed_query,
     clean_description_for_embed,
+    hierarchy_labels_match,
+    normalize_hierarchy_label,
     normalize_text,
     safe_str,
     sanitize_make_model,
     sanitize_prompt_field,
+    singularize_hierarchy_token,
     texts_match,
     to_int_or_none,
 )
@@ -369,78 +373,183 @@ def _no_match_result(echoed: dict[str, Any], message: str) -> dict[str, Any]:
     }
 
 
-def _extract_mapped_categories(
+_HierarchyLink = tuple[int | None, str | None, int | None, str | None]
+_WIPE_HIERARCHY_CACHE_TTL_SEC = 300.0
+_wipe_hierarchy_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
+_wipe_hierarchy_cache_lock = threading.Lock()
+
+
+def _extract_hierarchy_links(
     scoped_candidates: list[dict[str, Any]] | None,
-) -> list[tuple[int | None, str]]:
-    """Return ordered unique (CategoryId, Category) pairs from hierarchy-scoped master rows."""
+    *,
+    preferred_class_text: str | None = None,
+) -> list[_HierarchyLink]:
+    """Return ordered unique (AssetClassId, AssetClass, CategoryId, Category) links."""
     if not scoped_candidates:
         return []
-    seen: set[tuple[int | None, str]] = set()
-    out: list[tuple[int | None, str]] = []
-    for row in scoped_candidates:
-        cat_name = safe_str(row.get("category") or row.get("categoryname"))
+    pref = (preferred_class_text or "").strip()
+
+    # Prefer rows whose AssetClass spelling matches caller's exact casing first.
+    ordered_rows = sorted(
+        scoped_candidates,
+        key=lambda r: 0 if (pref and safe_str(r.get("assetclass")) == pref) else 1,
+    )
+    seen: set[tuple[int | None, str, int | None, str]] = set()
+    out: list[_HierarchyLink] = []
+    for row in ordered_rows:
+        ac_id = to_int_or_none(row.get("assetclassid"))
+        ac_name = safe_str(row.get("assetclass"))
         cat_id = to_int_or_none(row.get("categoryid"))
-        if not cat_name and cat_id is None:
+        cat_name = safe_str(row.get("category") or row.get("categoryname"))
+        if ac_id is None and not ac_name and cat_id is None and not cat_name:
             continue
-        norm_key = (cat_id, (cat_name or "").casefold())
+        norm_key = (
+            ac_id,
+            normalize_hierarchy_label(ac_name),
+            cat_id,
+            normalize_hierarchy_label(cat_name),
+        )
         if norm_key in seen:
             continue
         seen.add(norm_key)
-        out.append((cat_id, cat_name or ""))
+        out.append((ac_id, ac_name, cat_id, cat_name))
     return out
 
 
 def _resolve_wipe_hierarchy(
     echoed: dict[str, Any],
     scoped_candidates: list[dict[str, Any]] | None,
-) -> tuple[str | None, int | None, str | None, int | None, list[tuple[int | None, str]]]:
-    """Resolve (AssetClass, AssetClassId, Category, CategoryId, multi_mapped_categories).
+    *,
+    parent_class_candidates: list[dict[str, Any]] | None = None,
+) -> tuple[str | None, int | None, str | None, int | None, list[_HierarchyLink]]:
+    """Resolve (AssetClass, AssetClassId, Category, CategoryId, multi_mapped_links).
 
     Strictly honors caller-supplied AssetClass/Category; never borrows taxonomy from
     unrelated candidates when caller omitted hierarchy constraints.
     """
-    resolved_class = safe_str(echoed.get("AssetClass"))
-    resolved_class_id = to_int_or_none(echoed.get("AssetClassId"))
-    resolved_cat = safe_str(echoed.get("Category"))
-    resolved_cat_id = to_int_or_none(echoed.get("CategoryId"))
+    caller_class = safe_str(echoed.get("AssetClass"))
+    caller_class_id = to_int_or_none(echoed.get("AssetClassId"))
+    caller_cat = safe_str(echoed.get("Category"))
+    caller_cat_id = to_int_or_none(echoed.get("CategoryId"))
 
-    caller_gave_class = bool(resolved_class or resolved_class_id is not None)
-    caller_gave_cat = bool(resolved_cat or resolved_cat_id is not None)
-    if not (caller_gave_class or caller_gave_cat) or not scoped_candidates:
-        return resolved_class, resolved_class_id, resolved_cat, resolved_cat_id, []
+    caller_gave_class = bool(caller_class or caller_class_id is not None)
+    caller_gave_cat = bool(caller_cat or caller_cat_id is not None)
+    if not (caller_gave_class or caller_gave_cat):
+        return caller_class, caller_class_id, caller_cat, caller_cat_id, []
 
-    class_ids = {
-        cid
-        for row in scoped_candidates
-        if (cid := to_int_or_none(row.get("assetclassid"))) is not None
-    }
-    class_names = {
-        cname for row in scoped_candidates if (cname := safe_str(row.get("assetclass"))) is not None
-    }
+    links = _extract_hierarchy_links(scoped_candidates, preferred_class_text=caller_class)
+    cat_links = [lnk for lnk in links if lnk[2] is not None or lnk[3]]
+
+    resolved_class = caller_class
+    resolved_class_id = caller_class_id
+    resolved_cat = caller_cat
+    resolved_cat_id = caller_cat_id
+
     if caller_gave_class:
-        if resolved_class_id is None and len(class_ids) == 1:
-            resolved_class_id = next(iter(class_ids))
-        if resolved_class is None and len(class_names) == 1:
-            resolved_class = next(iter(class_names))
+        class_source = links or _extract_hierarchy_links(
+            parent_class_candidates, preferred_class_text=caller_class
+        )
+        unique_class_ids = {lnk[0] for lnk in class_source if lnk[0] is not None}
+        unique_class_names = {lnk[1] for lnk in class_source if lnk[1]}
+        if resolved_class_id is None and len(unique_class_ids) == 1:
+            resolved_class_id = next(iter(unique_class_ids))
+        if resolved_class is None and len(unique_class_names) == 1:
+            resolved_class = next(iter(unique_class_names))
 
-    mapped_cats = _extract_mapped_categories(scoped_candidates)
     if caller_gave_cat:
-        if resolved_cat_id is None and len(mapped_cats) == 1 and mapped_cats[0][0] is not None:
-            resolved_cat_id = mapped_cats[0][0]
-        if resolved_cat is None and len(mapped_cats) == 1 and mapped_cats[0][1]:
-            resolved_cat = mapped_cats[0][1]
+        # Caller explicitly provided Category (and optionally AssetClass):
+        # bind CategoryId ONLY when mapped within this exact hierarchy scope.
+        unique_cat_ids = {lnk[2] for lnk in cat_links if lnk[2] is not None}
+        unique_cat_names = {lnk[3] for lnk in cat_links if lnk[3]}
+        if resolved_cat_id is None and len(unique_cat_ids) == 1:
+            resolved_cat_id = next(iter(unique_cat_ids))
+        if resolved_cat is None and len(unique_cat_names) == 1:
+            resolved_cat = next(iter(unique_cat_names))
+        if caller_gave_class and resolved_class_id is None and len(cat_links) == 1:
+            resolved_class_id = cat_links[0][0]
         return resolved_class, resolved_class_id, resolved_cat, resolved_cat_id, []
 
     # Caller gave AssetClass only (no Category): restrict strictly to categories mapped
     # under that AssetClass in master data.
-    if len(mapped_cats) == 1:
-        resolved_cat_id, cat_label = mapped_cats[0]
-        resolved_cat = cat_label or None
-        return resolved_class, resolved_class_id, resolved_cat, resolved_cat_id, []
-    if len(mapped_cats) > 1:
-        return resolved_class, resolved_class_id, None, None, mapped_cats
+    # Deduplicate by (CategoryId, normalized Category) while keeping parent AssetClass link atomic.
+    unique_mapped: list[_HierarchyLink] = []
+    seen_cats: set[tuple[int | None, str]] = set()
+    for lnk in cat_links:
+        ckey = (lnk[2], normalize_hierarchy_label(lnk[3]))
+        if ckey in seen_cats:
+            continue
+        seen_cats.add(ckey)
+        unique_mapped.append(lnk)
+
+    if len(unique_mapped) == 1:
+        ac_id, ac_name, cat_id, cat_name = unique_mapped[0]
+        if resolved_class_id is None and ac_id is not None:
+            resolved_class_id = ac_id
+        if resolved_class is None and ac_name:
+            resolved_class = ac_name
+        return resolved_class, resolved_class_id, cat_name, cat_id, []
+
+    if len(unique_mapped) > 1:
+        return resolved_class, resolved_class_id, None, None, unique_mapped
 
     return resolved_class, resolved_class_id, resolved_cat, resolved_cat_id, []
+
+
+def _discover_scoped_hierarchy_rows(
+    probe_embedding: list[float] | None,
+    *,
+    customer_id: int,
+    asset_class_id: int | None = None,
+    asset_class: str | None = None,
+    category_id: int | None = None,
+    category: str | None = None,
+    request_id: str = "",
+) -> list[dict[str, Any]]:
+    """Fetch full set of hierarchy-scoped rows (up to 500) so multi-category AssetClasses are complete."""
+    if not probe_embedding:
+        return []
+    cache_key = (
+        id(query_masterdata),
+        customer_id,
+        asset_class_id,
+        normalize_hierarchy_label(asset_class),
+        category_id,
+        normalize_hierarchy_label(category),
+    )
+    now = time.monotonic()
+    with _wipe_hierarchy_cache_lock:
+        cached = _wipe_hierarchy_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < _WIPE_HIERARCHY_CACHE_TTL_SEC:
+            return cached[1]
+
+    rows = _scoped_query_masterdata(
+        probe_embedding,
+        customer_id=customer_id,
+        asset_class_id=asset_class_id,
+        asset_class=asset_class,
+        category_id=category_id,
+        category=category,
+        top_k=500,
+        request_id=request_id,
+    )
+    # Keep only unique taxonomy links in cache (compact memory footprint).
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for r in rows:
+        sig = (
+            to_int_or_none(r.get("assetclassid")),
+            safe_str(r.get("assetclass")),
+            to_int_or_none(r.get("categoryid")),
+            safe_str(r.get("category") or r.get("categoryname")),
+        )
+        if sig in seen:
+            continue
+        seen.add(sig)
+        deduped.append(r)
+
+    with _wipe_hierarchy_cache_lock:
+        _wipe_hierarchy_cache[cache_key] = (now, deduped)
+    return deduped
 
 
 def _generated_without_master(
@@ -452,24 +561,74 @@ def _generated_without_master(
     deadline: float | None,
     *,
     scoped_candidates: list[dict[str, Any]] | None = None,
+    probe_embedding: list[float] | None = None,
 ) -> dict[str, Any]:
     """No master row fit. Generate MakeModel + Model + FAR attributes under caller hierarchy."""
     if _deadline_hit(deadline):
         return _error_result(echoed, MSG_TIMED_OUT)
+
+    caller_class = safe_str(echoed.get("AssetClass"))
+    caller_class_id = to_int_or_none(echoed.get("AssetClassId"))
+    caller_cat = safe_str(echoed.get("Category"))
+    caller_cat_id = to_int_or_none(echoed.get("CategoryId"))
+    customer_id = to_int_or_none(echoed.get("CustomerId"))
+
+    combined_scoped = list(scoped_candidates or [])
+    parent_class_rows: list[dict[str, Any]] = []
+    if (
+        probe_embedding
+        and customer_id is not None
+        and (caller_class or caller_class_id is not None or caller_cat or caller_cat_id is not None)
+        and not _deadline_hit(deadline)
+    ):
+        try:
+            discovered = _discover_scoped_hierarchy_rows(
+                probe_embedding,
+                customer_id=customer_id,
+                asset_class_id=caller_class_id,
+                asset_class=caller_class,
+                category_id=caller_cat_id,
+                category=caller_cat,
+                request_id=request_id,
+            )
+            combined_scoped.extend(discovered)
+            if (
+                not combined_scoped
+                and (caller_class or caller_class_id is not None)
+                and (caller_cat or caller_cat_id is not None)
+            ):
+                # Caller gave existing AssetClass + brand-new Category: still resolve AssetClassId.
+                parent_class_rows = _discover_scoped_hierarchy_rows(
+                    probe_embedding,
+                    customer_id=customer_id,
+                    asset_class_id=caller_class_id,
+                    asset_class=caller_class,
+                    request_id=request_id,
+                )
+        except Exception as exc:
+            _log_stage_failure(request_id, "hierarchy-discover", exc)
 
     (
         resolved_class,
         resolved_class_id,
         resolved_cat,
         resolved_cat_id,
-        multi_mapped_cats,
-    ) = _resolve_wipe_hierarchy(echoed, scoped_candidates)
+        multi_mapped_links,
+    ) = _resolve_wipe_hierarchy(
+        echoed,
+        combined_scoped,
+        parent_class_candidates=parent_class_rows or None,
+    )
 
     prompt_context = dict(echoed)
     if resolved_class:
         prompt_context["AssetClass"] = resolved_class
     if resolved_cat:
         prompt_context["Category"] = resolved_cat
+
+    mapped_cat_pairs = (
+        [(lnk[2], lnk[3] or "") for lnk in multi_mapped_links] if multi_mapped_links else None
+    )
 
     wipe_data: dict[str, Any] = {}
     try:
@@ -478,18 +637,24 @@ def _generated_without_master(
             asset_description,
             prompt_context,
             request_id,
-            mapped_categories=multi_mapped_cats or None,
+            mapped_categories=mapped_cat_pairs,
         )
     except Exception as exc:
         _log_stage_failure(request_id, "select", exc)
 
-    if multi_mapped_cats and resolved_cat is None and resolved_cat_id is None:
+    if multi_mapped_links and resolved_cat is None and resolved_cat_id is None:
         picked_idx = to_int_or_none(wipe_data.get("mapped_category_index"))
-        if picked_idx is None or picked_idx < 1 or picked_idx > len(multi_mapped_cats):
+        if picked_idx is None or picked_idx < 1 or picked_idx > len(multi_mapped_links):
             picked_idx = 1
-        picked_id, picked_name = multi_mapped_cats[picked_idx - 1]
-        resolved_cat_id = picked_id
-        resolved_cat = picked_name or None
+        picked_ac_id, picked_ac_name, picked_cat_id, picked_cat_name = multi_mapped_links[
+            picked_idx - 1
+        ]
+        if resolved_class_id is None and picked_ac_id is not None:
+            resolved_class_id = picked_ac_id
+        if resolved_class is None and picked_ac_name:
+            resolved_class = picked_ac_name
+        resolved_cat_id = picked_cat_id
+        resolved_cat = picked_cat_name or None
 
     proposed_make, proposed_model, model_generated = _normalize_generated_make_and_model(
         wipe_data.get("make_model"),
@@ -821,6 +986,7 @@ _BRAND_STOP_TOKENS = frozenset(
     }
 )
 _MIN_MAKEMODEL_RESCUE_SCORE = 0.52
+_MIN_EXACT_MAKEMODEL_SCORE = 0.40
 
 
 def _meaningful_make_or_type_tokens(text: Any) -> list[str]:
@@ -831,12 +997,25 @@ def _meaningful_make_or_type_tokens(text: Any) -> list[str]:
     ]
 
 
+def _candidate_exact_make_model_match(row: dict[str, Any], asset_name: str) -> bool:
+    """True when catalog MakeModel is the same product label as AssetName (e.g. Ambulance)."""
+    mm = safe_str(row.get("makemodel"))
+    name = safe_str(asset_name)
+    if not mm or not name or _is_placeholder_make_model(mm):
+        return False
+    if texts_match(mm, name):
+        return True
+    return normalize_hierarchy_label(mm) == normalize_hierarchy_label(name)
+
+
 def _candidate_shares_make_token(
     row: dict[str, Any],
     asset_name: str,
     asset_description: str = "",
 ) -> bool:
     """True when candidate's MakeModel (incl. 2-3 char brands like HP, LG, IR) appears in input."""
+    if _candidate_exact_make_model_match(row, asset_name):
+        return True
     mm = safe_str(row.get("makemodel"))
     if _is_placeholder_make_model(mm):
         return False
@@ -855,10 +1034,12 @@ def _candidate_shares_subcat_token(
     sub = safe_str(row.get("subcategory"))
     if not sub:
         return False
-    sub_tokens = _meaningful_make_or_type_tokens(sub)
+    sub_tokens = [singularize_hierarchy_token(t) for t in _meaningful_make_or_type_tokens(sub)]
     if not sub_tokens:
         return False
-    haystack = set(_model_tokens(f"{asset_name} {asset_description}"))
+    haystack = {
+        singularize_hierarchy_token(t) for t in _model_tokens(f"{asset_name} {asset_description}")
+    }
     return any(tok in haystack for tok in sub_tokens)
 
 
@@ -930,6 +1111,14 @@ def _candidates_above_threshold(
             asset_name and _candidate_shares_subcat_token(row, asset_name, asset_description)
         )
         if score >= MIN_MATCH_SCORE and (allow_llm_ctx or shares_make or shares_subcat):
+            eligible.append(row)
+            continue
+        if (
+            score >= _MIN_EXACT_MAKEMODEL_SCORE
+            and asset_name
+            and _candidate_exact_make_model_match(row, asset_name)
+        ):
+            # Exact MakeModel == AssetName (Ambulance, etc.): never miss an existing catalog row.
             eligible.append(row)
             continue
         if (
@@ -1152,6 +1341,8 @@ def _llm_review_match(
     request_id: str,
     deadline: float | None,
     debug: dict[str, Any] | None = None,
+    *,
+    probe_embedding: list[float] | None = None,
 ) -> dict[str, Any]:
     """LLM picks among above-threshold candidates; falls back to top-score on failure."""
     eligible = _candidates_above_threshold(
@@ -1173,6 +1364,7 @@ def _llm_review_match(
             MSG_NO_ACCEPTABLE_MATCH,
             deadline,
             scoped_candidates=candidates,
+            probe_embedding=probe_embedding,
         )
 
     llm: dict[str, Any] | None = None
@@ -1207,6 +1399,7 @@ def _llm_review_match(
                 MSG_NO_ACCEPTABLE_MATCH,
                 deadline,
                 scoped_candidates=candidates,
+                probe_embedding=probe_embedding,
             )
         return _complete_match_from_candidate(
             echoed,
@@ -1237,6 +1430,7 @@ def _llm_review_match(
             MSG_NO_ACCEPTABLE_MATCH,
             deadline,
             scoped_candidates=candidates,
+            probe_embedding=probe_embedding,
         )
     if index is None or index < 1 or index > len(eligible):
         logging.warning(
@@ -1247,9 +1441,26 @@ def _llm_review_match(
         if debug is not None:
             debug["llm_fallback"] = "top_score_invalid_index"
             debug["decision_path"] = "llm_review→fallback_invalid_index"
+        strict_eligible = _candidates_above_threshold(
+            candidates,
+            asset_name,
+            asset_description,
+            allow_llm_ctx=False,
+        )
+        if not strict_eligible:
+            return _generated_without_master(
+                echoed,
+                asset_name,
+                asset_description,
+                request_id,
+                MSG_NO_ACCEPTABLE_MATCH,
+                deadline,
+                scoped_candidates=candidates,
+                probe_embedding=probe_embedding,
+            )
         return _complete_match_from_candidate(
             echoed,
-            _stable_master(eligible),
+            _stable_master(strict_eligible),
             asset_name,
             asset_description,
             request_id,
@@ -1291,6 +1502,7 @@ def _scoped_query_masterdata(
     category: str | None = None,
     sub_category_id: int | None = None,
     sub_category: str | None = None,
+    top_k: int | None = None,
     request_id: str = "",
 ) -> list[dict[str, Any]]:
     """Query Pinecone within caller's exact hierarchy and post-verify hierarchy scope."""
@@ -1303,17 +1515,30 @@ def _scoped_query_masterdata(
         extra_kwargs["sub_category_id"] = sub_category_id
     if sub_category:
         extra_kwargs["sub_category"] = sub_category
+    if top_k is not None:
+        extra_kwargs["top_k"] = top_k
 
-    rows = query_masterdata(
-        embedding,
-        customer_id=customer_id,
-        category_id=category_id,
-        asset_class_id=asset_class_id,
-        request_id=request_id,
-        **extra_kwargs,
-    )
-    # Second-layer guard (also protects mocked query_masterdata in tests):
-    # never allow a row from another AssetClass / Category / SubCategory when specified.
+    try:
+        rows = query_masterdata(
+            embedding,
+            customer_id=customer_id,
+            category_id=category_id,
+            asset_class_id=asset_class_id,
+            request_id=request_id,
+            **extra_kwargs,
+        )
+    except TypeError:
+        extra_kwargs.pop("top_k", None)
+        rows = query_masterdata(
+            embedding,
+            customer_id=customer_id,
+            category_id=category_id,
+            asset_class_id=asset_class_id,
+            request_id=request_id,
+            **extra_kwargs,
+        )
+    # Second-layer guard (also protects mocked query_masterdata in tests).
+    # Label-equivalent sibling IDs (Vehicles/2024 vs VEHICLES/1240) are allowed.
     kept: list[dict[str, Any]] = []
     for row in rows:
         row_cid = to_int_or_none(row.get("customerid"))
@@ -1349,6 +1574,124 @@ def _tag_context_scores(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         tagged["_from_hierarchy_ctx"] = True
         out.append(tagged)
     return out
+
+
+def _build_hierarchy_ctx_prefix(
+    *,
+    asset_class: str | None,
+    asset_class_id: int | None,
+    category: str | None,
+    category_id: int | None,
+    sub_category: str | None,
+    scoped_candidates: list[dict[str, Any]],
+) -> str:
+    """Build hierarchy context prefix for secondary retrieval without biasing multi-category classes."""
+    eff_class = asset_class
+    eff_cat = category
+    if not eff_class and asset_class_id is not None and scoped_candidates:
+        names = {c for r in scoped_candidates if (c := safe_str(r.get("assetclass"))) is not None}
+        if len(names) == 1:
+            eff_class = next(iter(names))
+
+    if not eff_cat and scoped_candidates:
+        if category_id is not None:
+            cat_names = {
+                c
+                for r in scoped_candidates
+                if (c := safe_str(r.get("category") or r.get("categoryname"))) is not None
+            }
+            if len(cat_names) == 1:
+                eff_cat = next(iter(cat_names))
+        elif eff_class or asset_class_id is not None:
+            # Include mapped Category ONLY when all scoped hits share a single mapped Category;
+            # when multiple Categories are mapped under AssetClass, leave Category open so all compete.
+            links = _extract_hierarchy_links(scoped_candidates)
+            unique_cats = {
+                (lnk[2], normalize_hierarchy_label(lnk[3]))
+                for lnk in links
+                if lnk[2] is not None or lnk[3]
+            }
+            if len(unique_cats) == 1:
+                eff_cat = next(
+                    (lnk[3] for lnk in links if lnk[3]),
+                    None,
+                )
+
+    return " ".join(x for x in (eff_class, eff_cat, sub_category) if x)
+
+
+def _enforce_output_hierarchy_invariant(
+    result: dict[str, Any],
+    *,
+    echoed: dict[str, Any],
+    asset_name: str,
+    asset_description: str,
+    asset_class_id: int | None,
+    asset_class: str | None,
+    category_id: int | None,
+    category: str | None,
+    sub_category_id: int | None,
+    sub_category: str | None,
+    scoped_candidates: list[dict[str, Any]],
+    probe_embedding: list[float] | None,
+    item_id: str,
+    deadline: float | None,
+) -> dict[str, Any]:
+    """Final defense-in-depth invariant: master output MUST never break caller hierarchy."""
+    master = result.get("master")
+    if not isinstance(master, dict) or result.get("Error"):
+        return result
+
+    violated = False
+    # Caller IDs are strict. Text labels are also enforced when provided.
+    if asset_class_id is not None and to_int_or_none(master.get("AssetClassId")) not in (
+        None,
+        asset_class_id,
+    ):
+        violated = True
+    if (
+        asset_class
+        and master.get("AssetClass")
+        and not hierarchy_labels_match(master.get("AssetClass"), asset_class)
+    ):
+        violated = True
+    if category_id is not None and to_int_or_none(master.get("CategoryId")) not in (
+        None,
+        category_id,
+    ):
+        violated = True
+    if (
+        category
+        and master.get("Category")
+        and not hierarchy_labels_match(master.get("Category"), category)
+    ):
+        violated = True
+    if result.get("MatchFound") == "Y":
+        if (
+            sub_category_id is not None
+            and to_int_or_none(master.get("SubCategoryId")) != sub_category_id
+        ):
+            violated = True
+        if sub_category and not hierarchy_labels_match(master.get("SubCategory"), sub_category):
+            violated = True
+
+    if not violated:
+        return result
+
+    logging.error(
+        "[%s] Output hierarchy invariant blocked out-of-scope recommendation; regenerating in-scope",
+        item_id,
+    )
+    return _generated_without_master(
+        echoed,
+        asset_name,
+        asset_description,
+        item_id,
+        MSG_NO_ACCEPTABLE_MATCH,
+        deadline,
+        scoped_candidates=scoped_candidates,
+        probe_embedding=probe_embedding,
+    )
 
 
 def match_one_asset(
