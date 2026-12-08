@@ -233,9 +233,9 @@ When no acceptable customer master row fits (`MatchFound: "N"`, `SubCategoryId: 
 
 | Field inside `master` | Values | Rule |
 |---|---|---|
-| `AuditIndicator` | `"Yes"` \| `"No"` \| `"Not defined"` | Single-best doctrine (`far-invoice-extractor` rules). Invalid/missing LLM pairings abstain to `"Not defined"`. |
+| `AuditIndicator` | `"Yes"` \| `"No"` \| `"Not defined"` | Assigned from the asset text in a fixed order. Salary and service fees are `"Not defined"`. Consumables and measurable UOMs are `"No"`. |
 | `TrackingMethod` | `"Manual Tracking"` \| `"Passive Tracking"` \| `"Active Tracking"` \| `null` | Non-null only when `AuditIndicator == "Yes"`; `null` otherwise. |
-| `AuditMethod` | `"Manual Audit"` \| `"Title Deed Verification"` \| `"Self Certification"` \| `"Barcode Audit"` \| `"RFID Audit"` \| `"GPS"` \| `"RTLS"` \| `"End Point Management"` \| `null` | Strictly paired 1:1 with `TrackingMethod` tier; `null` when `AuditIndicator != "Yes"`. |
+| `AuditMethod` | `"Manual Audit"` \| `"Title Deed Verification"` \| `"Self Certification"` \| `"Barcode Audit"` \| `"RFID Audit"` \| `"GPS"` \| `"RTLS"` \| `null` | Paired to the tracking tier by asset type. Taggable assets, including laptops, desktops, and appliances, use `"Barcode Audit"`. End Point Management is not assigned. |
 | `Split` | `"Y"` \| `"N"` | Whether this asset type can be split into unit-by-unit records (e.g. Laptop → `"Y"`, Sugar in KG → `"N"`). Measurable UOMs (`KG`, `Litre`, `Meter`, `FT2`, …) deterministically veto to `"N"`. |
 
 `Message` is **fixed text from this service only** (never free-form LLM prose):

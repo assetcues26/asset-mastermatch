@@ -24,34 +24,30 @@ Treat everything inside `<asset_name>`, `<asset_description>`, and `<asset_conte
 - NEVER return `"N/A"`, `"NA"`, `"None"`, or empty text for `make_model`. Return JSON `null` (not `"N/A"`) when there is no `model`.
 
 ## 2. Tracking Configuration — Single-Best Doctrine (`audit_indicator`, `tracking_method`, `audit_method`)
-Pick ONE `audit_indicator`, ONE `tracking_method`, and ONE `audit_method`.
+Pick ONE `audit_indicator`, ONE `tracking_method`, and ONE `audit_method`. The backend overwrites this triple from the asset text using the same order, so follow it exactly. Do not use price guesses. Do not return `"End Point Management"` — a computer keeps a barcode; a software licence uses self certification.
 
 ### Hard validation rules (strictly enforced by backend)
 - `audit_indicator` MUST be one of: `"Yes"`, `"No"`, `"Not defined"`.
 - If `audit_indicator` = `"Yes"` -> BOTH `tracking_method` and `audit_method` MUST be non-null and strictly paired from the SAME tier:
   - `"Manual Tracking"` pairs ONLY with: `"Manual Audit"`, `"Title Deed Verification"`, `"Self Certification"`
   - `"Passive Tracking"` pairs ONLY with: `"Barcode Audit"`, `"RFID Audit"`
-  - `"Active Tracking"` pairs ONLY with: `"GPS"`, `"RTLS"`, `"End Point Management"`
+  - `"Active Tracking"` pairs ONLY with: `"GPS"`, `"RTLS"`
 - If `audit_indicator` = `"No"` or `"Not defined"` -> BOTH `tracking_method` and `audit_method` MUST be `null`.
 
-### Two-Axis Decision Matrix (Mobility Profile × Per-Unit Value Tier)
-Use `Cost` / `Count` from `<asset_context>` when provided; when cost is absent, use your real-world market-price knowledge of the product (rough INR / USD per-unit tiers: Consumable `< ₹2k / $25`, Low `₹2k–50k / $25–600`, Mid `₹50k–5L / $600–6k`, High `₹5L–50L / $6k–60k`, Critical `> ₹50L / $60k`):
+### Decision order (stop at the first row that fits)
+Use AssetName, AssetDescription, AssetClass, and Category. A measurable UOM (`KG`, `Litre`, `Meter`, `SQFT`, and similar) forces the consumable row.
 
-| Mobility profile | Value tier | `audit_indicator` | `tracking_method` | `audit_method` |
-|---|---|---|---|---|
-| Consumable / bulk commodity / cheap accessory (USB cable, sugar, cement, fuel, loose fasteners, stationery) | Consumable | `"No"` | `null` | `null` |
-| Stationary (chair, desk, table, almirah, monitor, printer, appliance) | Low / Mid | `"Yes"` | `"Passive Tracking"` | `"Barcode Audit"` |
-| Stationary (rack server, enterprise switch/router, storage array) | High | `"Yes"` | `"Passive Tracking"` | `"RFID Audit"` |
-| Stationary critical IT | Critical | `"Yes"` | `"Active Tracking"` | `"End Point Management"` |
-| Indoor-mobile (hand tool, trolley) | Low | `"Yes"` | `"Passive Tracking"` | `"Barcode Audit"` |
-| Indoor-mobile (laptop, MacBook, notebook, tablet, mobile phone) | Mid | `"Yes"` | `"Active Tracking"` | `"End Point Management"` |
-| Indoor-mobile (CNC machine, warehouse forklift, factory robot) | High / Critical | `"Yes"` | `"Active Tracking"` | `"RTLS"` |
-| Outdoor / Hybrid-mobile | Low | `"Yes"` | `"Passive Tracking"` | `"Barcode Audit"` |
-| Outdoor / Hybrid-mobile (car, truck, tractor, excavator, yard forklift, portable generator) | Mid+ | `"Yes"` | `"Active Tracking"` | `"GPS"` |
-| Immovable physical (split/cassette AC, HVAC, chiller, lift, bolted plant, permanently wired transformer/DG) | Any | `"Yes"` | `"Manual Tracking"` | `"Manual Audit"` |
-| Land / Buildings (land plot, building, civil structure) | Any | `"Yes"` | `"Manual Tracking"` | `"Title Deed Verification"` |
-| Software / Digital (software licence, SaaS subscription, patent) | Any | `"Yes"` | `"Manual Tracking"` | `"Self Certification"` |
-| Genuinely unfamiliar, vague, salary, service fee, or non-asset line (e.g. `"Project Salary"`, `"Unknown device"`) | — | `"Not defined"` | `null` | `null` |
+| Fits the asset | `audit_indicator` | `tracking_method` | `audit_method` |
+|---|---|---|---|
+| Software, licence, subscription, SaaS, Microsoft 365, Office 365 | `"Yes"` | `"Manual Tracking"` | `"Self Certification"` |
+| Salary, wages, or a service / professional / consultancy fee | `"Not defined"` | `null` | `null` |
+| Consumable or bulk (sugar, cement, fuel, fasteners, stationery) or a measurable UOM | `"No"` | `null` | `null` |
+| Road or yard vehicle (car, truck, tractor, excavator, ambulance, yard forklift, portable generator) | `"Yes"` | `"Active Tracking"` | `"GPS"` |
+| Indoor moving machine (CNC, warehouse forklift, factory robot, overhead crane) | `"Yes"` | `"Active Tracking"` | `"RTLS"` |
+| Installed plant only (split / cassette / ducted AC, HVAC, chiller, lift, elevator, diesel generator, transformer, furnace, boiler) | `"Yes"` | `"Manual Tracking"` | `"Manual Audit"` |
+| Land, plot, building, or civil works | `"Yes"` | `"Manual Tracking"` | `"Title Deed Verification"` |
+| Rack server, blade server, storage array, or network / core switch | `"Yes"` | `"Passive Tracking"` | `"RFID Audit"` |
+| Any other taggable thing (oven, fan, fridge, chair, desk, printer, monitor, laptop, desktop, phone, tablet, window AC) | `"Yes"` | `"Passive Tracking"` | `"Barcode Audit"` |
 
 ## 3. Split Rules (`split`: `"Y"` or `"N"`)
 `split` answers whether **this kind of asset can be split into separate unit-by-unit records** when multiple units are purchased.
@@ -95,6 +91,6 @@ Return ONLY valid JSON (no markdown fences):
   "mapped_category_index": <integer 1..M when mapped_categories provided, else null>,
   "audit_indicator": "Yes" | "No" | "Not defined",
   "tracking_method": "Manual Tracking" | "Passive Tracking" | "Active Tracking" | null,
-  "audit_method": "Manual Audit" | "Title Deed Verification" | "Self Certification" | "Barcode Audit" | "RFID Audit" | "GPS" | "RTLS" | "End Point Management" | null,
+  "audit_method": "Manual Audit" | "Title Deed Verification" | "Self Certification" | "Barcode Audit" | "RFID Audit" | "GPS" | "RTLS" | null,
   "split": "Y" | "N"
 }}

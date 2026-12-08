@@ -8,8 +8,10 @@ from asset_master_match.core.far_rules import (
     AUDIT_METHODS_BY_TIER,
     canonical_uom,
     extract_uom_from_asset,
+    infer_tracking_config,
     is_countable_uom,
     is_measurable_uom,
+    resolve_asset_tracking,
     resolve_split_flag,
     resolve_tracking_config,
 )
@@ -122,6 +124,68 @@ class TestResolveTrackingConfig:
                 "audit_method": "Magic Scanner",
             }
         ) == ("Not defined", None, None)
+
+
+class TestInferTrackingConfig:
+    @pytest.mark.parametrize(
+        ("name", "description", "asset_class", "expected"),
+        [
+            ("ELECTRIC OVEN", "", "", ("Yes", "Passive Tracking", "Barcode Audit")),
+            ("PEDESTAL FAN", "", "Furniture", ("Yes", "Passive Tracking", "Barcode Audit")),
+            ("Apple MacBook Pro 14", "", "Computers", ("Yes", "Passive Tracking", "Barcode Audit")),
+            (
+                "Dell OptiPlex desktop",
+                "includes office license",
+                "IT Assets",
+                ("Yes", "Passive Tracking", "Barcode Audit"),
+            ),
+            (
+                "Adobe Photoshop license",
+                "",
+                "Software",
+                ("Yes", "Manual Tracking", "Self Certification"),
+            ),
+            ("Office 365 subscription", "", "", ("Yes", "Manual Tracking", "Self Certification")),
+            ("Tata truck", "", "Vehicles", ("Yes", "Active Tracking", "GPS")),
+            ("Land Rover Defender", "", "", ("Yes", "Active Tracking", "GPS")),
+            ("Yard forklift", "", "", ("Yes", "Active Tracking", "GPS")),
+            ("Warehouse forklift", "", "", ("Yes", "Active Tracking", "RTLS")),
+            ("CNC lathe", "", "", ("Yes", "Active Tracking", "RTLS")),
+            ("Voltas cassette AC", "", "", ("Yes", "Manual Tracking", "Manual Audit")),
+            ("Window AC", "", "", ("Yes", "Passive Tracking", "Barcode Audit")),
+            ("Diesel generator", "", "", ("Yes", "Manual Tracking", "Manual Audit")),
+            ("Freehold land", "", "", ("Yes", "Manual Tracking", "Title Deed Verification")),
+            ("Building works", "", "", ("Yes", "Manual Tracking", "Title Deed Verification")),
+            ("Dell PowerEdge rack server", "", "", ("Yes", "Passive Tracking", "RFID Audit")),
+            ("Windows server license", "", "", ("Yes", "Manual Tracking", "Self Certification")),
+            ("Project salary", "", "", ("Not defined", None, None)),
+            ("Sugar 25 KG", "", "", ("No", None, None)),
+            ("Car lift", "", "", ("Yes", "Manual Tracking", "Manual Audit")),
+            ("Furnace oil", "", "", ("No", None, None)),
+        ],
+    )
+    def test_asset_text_picks_the_pair(self, name, description, asset_class, expected):
+        assert (
+            infer_tracking_config(
+                asset_name=name,
+                asset_description=description,
+                asset_class=asset_class,
+            )
+            == expected
+        )
+
+    def test_measurable_uom_forces_no_audit(self):
+        assert infer_tracking_config(asset_name="Laptop", uom="KG") == ("No", None, None)
+
+    def test_model_pair_cannot_override_a_named_asset(self):
+        assert resolve_asset_tracking(
+            {
+                "audit_indicator": "Yes",
+                "tracking_method": "Active Tracking",
+                "audit_method": "End Point Management",
+            },
+            asset_name="Dell Latitude laptop",
+        ) == ("Yes", "Passive Tracking", "Barcode Audit")
 
 
 class TestSplitAndUomRules:

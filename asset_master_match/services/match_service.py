@@ -32,8 +32,8 @@ from asset_master_match.core.config import (
 )
 from asset_master_match.core.far_rules import (
     extract_uom_from_asset,
+    resolve_asset_tracking,
     resolve_split_flag,
-    resolve_tracking_config,
 )
 from asset_master_match.prompts.builders import (
     build_make_and_model_prompt,
@@ -736,7 +736,14 @@ def _generated_without_master(
         asset_name,
     )
 
-    audit_indicator, tracking_method, audit_method = resolve_tracking_config(wipe_data)
+    audit_indicator, tracking_method, audit_method = resolve_asset_tracking(
+        wipe_data,
+        asset_name=asset_name,
+        asset_description=asset_description,
+        asset_class=resolved_class or caller_class,
+        category=resolved_cat or caller_cat,
+        uom=extract_uom_from_asset(echoed),
+    )
     split_flag = resolve_split_flag(
         wipe_data.get("split"),
         uom=extract_uom_from_asset(echoed),

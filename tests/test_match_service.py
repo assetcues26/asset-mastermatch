@@ -870,8 +870,8 @@ def test_wipe_populates_tracking_and_split_fields_for_laptop(
     assert master["Model"] == "MacBook Pro 14 M3"
     assert master["ModelId"] is None
     assert master["AuditIndicator"] == "Yes"
-    assert master["TrackingMethod"] == "Active Tracking"
-    assert master["AuditMethod"] == "End Point Management"
+    assert master["TrackingMethod"] == "Passive Tracking"
+    assert master["AuditMethod"] == "Barcode Audit"
     # Count=1 still returns Split="Y" because Laptop is a splittable asset type.
     assert master["Split"] == "Y"
 
@@ -907,29 +907,29 @@ def test_wipe_measurable_uom_vetoes_split_to_n(mock_embedding, mock_pinecone, mo
     assert master["Split"] == "N"
 
 
-def test_wipe_invalid_tracking_pair_abstains_to_not_defined(
+def test_wipe_rejects_model_audit_pair_and_uses_asset_rules(
     mock_embedding, mock_pinecone, mock_llm
 ):
     mock_embedding()
     mock_pinecone([])
     mock_llm(
         {
-            "make_model": "Custom industrial unit",
+            "make_model": "Electric Oven",
             "audit_indicator": "Yes",
-            "tracking_method": "Passive Tracking",
-            "audit_method": "GPS",  # cross-tier mismatch
+            "tracking_method": "Manual Tracking",
+            "audit_method": "Manual Audit",
             "split": "Y",
         }
     )
     result = match_one_asset(
-        {"AssetName": "Custom industrial unit"},
+        {"AssetName": "ELECTRIC OVEN"},
         customer_id=2001,
-        request_id="wipe-bad-pair",
+        request_id="wipe-oven-barcode",
     )
     master = result["master"]
-    assert master["AuditIndicator"] == "Not defined"
-    assert master["TrackingMethod"] is None
-    assert master["AuditMethod"] is None
+    assert master["AuditIndicator"] == "Yes"
+    assert master["TrackingMethod"] == "Passive Tracking"
+    assert master["AuditMethod"] == "Barcode Audit"
     assert master["Split"] == "Y"
 
 

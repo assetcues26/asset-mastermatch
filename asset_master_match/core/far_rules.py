@@ -12,6 +12,10 @@ for standalone master-record generation:
      ``None``.
    - Any missing or invalid combination abstains to
      ``("Not defined", None, None)`` rather than inventing a generic default.
+   - Wipe-path assignment does not trust that model guess. ``resolve_asset_tracking``
+     picks the pair from the asset text in a fixed order (software, vehicle, installed
+     plant, taggable default, and so on). End Point Management is a legal pair but is
+     not assigned; a laptop or desktop keeps Barcode Audit.
 
 2. **Split-vs-Measure Doctrine**:
    - ``Split`` in ``{"Y", "N"}`` answers whether this asset/master type can be
@@ -23,8 +27,11 @@ for standalone master-record generation:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
+
+from asset_master_match.utils.helpers import normalize_text
 
 # Canonical wire strings (exact match with far-invoice-extractor enums)
 AUDIT_INDICATORS: tuple[str, ...] = (
@@ -305,6 +312,256 @@ def is_valid_tracking_config(
         allowed = AUDIT_METHODS_BY_TIER.get(tracking_method, frozenset())
         return audit_method in allowed
     return tracking_method is None and audit_method is None
+
+
+_BARCODE: tuple[str, str | None, str | None] = ("Yes", "Passive Tracking", "Barcode Audit")
+_RFID: tuple[str, str | None, str | None] = ("Yes", "Passive Tracking", "RFID Audit")
+_GPS: tuple[str, str | None, str | None] = ("Yes", "Active Tracking", "GPS")
+_RTLS: tuple[str, str | None, str | None] = ("Yes", "Active Tracking", "RTLS")
+_MANUAL: tuple[str, str | None, str | None] = ("Yes", "Manual Tracking", "Manual Audit")
+_TITLE: tuple[str, str | None, str | None] = ("Yes", "Manual Tracking", "Title Deed Verification")
+_SELF: tuple[str, str | None, str | None] = ("Yes", "Manual Tracking", "Self Certification")
+_NO_AUDIT: tuple[str, str | None, str | None] = ("No", None, None)
+_NOT_DEFINED: tuple[str, str | None, str | None] = ("Not defined", None, None)
+
+# First matching group wins. Short tokens use word boundaries so "car" does not hit "cartridge".
+_SOFTWARE_TERMS: tuple[str, ...] = (
+    "software",
+    "saas",
+    "subscription",
+    "subscriptions",
+    "licence",
+    "license",
+    "licences",
+    "licenses",
+    "microsoft 365",
+    "office 365",
+)
+_VAGUE_TERMS: tuple[str, ...] = (
+    "project salary",
+    "salary",
+    "salaries",
+    "wage",
+    "wages",
+    "service fee",
+    "professional fee",
+    "consultancy fee",
+    "consulting fee",
+    "consultation fee",
+)
+_NOT_A_VEHICLE: tuple[str, ...] = (
+    "car lift",
+    "car washer",
+    "car parking",
+    "car shade",
+    "car ramp",
+    "bus bar",
+    "busbar",
+)
+_VEHICLE_TERMS: tuple[str, ...] = (
+    "land rover",
+    "land cruiser",
+    "yard forklift",
+    "outdoor forklift",
+    "car",
+    "truck",
+    "tractor",
+    "excavator",
+    "jeep",
+    "motorcycle",
+    "scooter",
+    "minivan",
+    "mini van",
+    "van",
+    "pickup",
+    "suv",
+    "ambulance",
+    "vehicle",
+    "vehicles",
+    "lorry",
+    "tempo",
+    "dumper",
+    "bulldozer",
+    "passenger bus",
+    "school bus",
+    "mini bus",
+    "minibus",
+    "staff bus",
+    "portable generator",
+)
+_INDOOR_MACHINE_TERMS: tuple[str, ...] = (
+    "cnc",
+    "forklift",
+    "fork lift",
+    "reach truck",
+    "stacker",
+    "agv",
+    "industrial robot",
+    "factory robot",
+    "scissor lift",
+    "pallet truck",
+    "overhead crane",
+    "eot crane",
+)
+_FUEL_PRODUCT_TERMS: tuple[str, ...] = ("furnace oil",)
+_PLANT_TERMS: tuple[str, ...] = (
+    "split ac",
+    "cassette ac",
+    "ducted ac",
+    "ductable ac",
+    "central ac",
+    "central air",
+    "vrv",
+    "vrf",
+    "hvac",
+    "chiller",
+    "air handling unit",
+    "ahu",
+    "elevator",
+    "escalator",
+    "passenger lift",
+    "goods lift",
+    "service lift",
+    "lift",
+    "diesel generator",
+    "dg set",
+    "generator set",
+    "transformer",
+    "furnace",
+    "boiler",
+    "cooling tower",
+)
+_LAND_TERMS: tuple[str, ...] = (
+    "land",
+    "plot",
+    "building",
+    "buildings",
+    "civil structure",
+    "civil work",
+    "civil works",
+    "building work",
+    "building works",
+    "leasehold",
+)
+_CONSUMABLE_TERMS: tuple[str, ...] = (
+    "sugar",
+    "cement",
+    "sand",
+    "rice",
+    "flour",
+    "stationery",
+    "fastener",
+    "screw",
+    "screws",
+    "bolt",
+    "bolts",
+    "nut",
+    "nuts",
+    "aggregate",
+    "bitumen",
+    "petrol",
+    "diesel",
+    "hsd",
+    "solvent",
+    "lubricant",
+)
+_RACK_IT_TERMS: tuple[str, ...] = (
+    "rack server",
+    "blade server",
+    "storage array",
+    "disk array",
+    "core switch",
+    "network switch",
+    "san switch",
+    "ethernet switch",
+    "server",
+)
+
+
+def _tracking_text(*parts: Any) -> str:
+    raw = " ".join(normalize_text(part) for part in parts if normalize_text(part))
+    raw = raw.casefold().replace("&", " and ")
+    raw = re.sub(r"[^a-z0-9]+", " ", raw)
+    raw = re.sub(r"\ba c\b", "ac", raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _has_term(text: str, term: str) -> bool:
+    return re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text) is not None
+
+
+def _has_any(text: str, terms: tuple[str, ...]) -> bool:
+    return any(_has_term(text, term) for term in terms)
+
+
+def infer_tracking_config(
+    *,
+    asset_name: Any = "",
+    asset_description: Any = "",
+    asset_class: Any = "",
+    category: Any = "",
+    uom: Any = None,
+) -> tuple[str, str | None, str | None]:
+    """Assign ``(AuditIndicator, TrackingMethod, AuditMethod)`` from the asset text.
+
+    First matching group wins. A taggable physical asset that matches nothing more
+    specific gets Barcode Audit. End Point Management is never returned.
+    """
+    # Name, class, and category decide software vs fees. Description is included
+    # below so "DG set" or "split AC" still matches when it is not the title.
+    identity = _tracking_text(asset_name, asset_class, category)
+    text = _tracking_text(asset_name, asset_description, asset_class, category)
+    if not text and not is_measurable_uom(uom):
+        return _NOT_DEFINED
+    if _has_any(identity, _SOFTWARE_TERMS):
+        return _SELF
+    if _has_any(identity, _VAGUE_TERMS):
+        return _NOT_DEFINED
+    if is_measurable_uom(uom):
+        return _NO_AUDIT
+    if _has_any(text, _VEHICLE_TERMS) and not _has_any(text, _NOT_A_VEHICLE):
+        return _GPS
+    if _has_any(text, _INDOOR_MACHINE_TERMS):
+        return _RTLS
+    if _has_any(text, _FUEL_PRODUCT_TERMS):
+        return _NO_AUDIT
+    if _has_any(text, _PLANT_TERMS):
+        return _MANUAL
+    if _has_any(text, _LAND_TERMS):
+        return _TITLE
+    if _has_any(text, _CONSUMABLE_TERMS):
+        return _NO_AUDIT
+    if _has_any(text, _RACK_IT_TERMS):
+        return _RFID
+    if text:
+        return _BARCODE
+    return _NOT_DEFINED
+
+
+def resolve_asset_tracking(
+    raw: Mapping[str, Any] | None,
+    *,
+    asset_name: Any = "",
+    asset_description: Any = "",
+    asset_class: Any = "",
+    category: Any = "",
+    uom: Any = None,
+) -> tuple[str, str | None, str | None]:
+    """Prefer the asset-text rules over the model pair.
+
+    ``raw`` is ignored when the asset text or UOM decides the triple. An empty
+    asset falls back to ``resolve_tracking_config``.
+    """
+    text = _tracking_text(asset_name, asset_description, asset_class, category)
+    if text or is_measurable_uom(uom):
+        return infer_tracking_config(
+            asset_name=asset_name,
+            asset_description=asset_description,
+            asset_class=asset_class,
+            category=category,
+            uom=uom,
+        )
+    return resolve_tracking_config(raw)
 
 
 def resolve_tracking_config(

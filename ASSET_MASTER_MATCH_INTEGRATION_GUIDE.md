@@ -240,7 +240,9 @@ Applies to **Outcome 3 (New Master Generated)**:
 ### 5.3 Enumerations & Invariants for New-Master Fields (`MatchFound == "N"`)
 
 #### `AuditIndicator`, `TrackingMethod`, and `AuditMethod` Pairing Rules
-The API enforces strict server-side validation before returning:
+On a new-master row the service assigns this triple from the asset text. First match wins: software licence or subscription → Self Certification; salary or service fee → Not defined; consumable or measurable UOM → No; road or yard vehicle → GPS; indoor moving machine → RTLS; installed plant (split or cassette AC, HVAC, lift, diesel generator, transformer) → Manual Audit; land or building → Title Deed Verification; rack server or network switch → RFID Audit; every other taggable asset, including ovens, fans, chairs, laptops, and desktops → Barcode Audit. End Point Management is not returned.
+
+The stored triple always satisfies these invariants:
 
 1. If `AuditIndicator` is `"No"` or `"Not defined"`:
    - `TrackingMethod` is guaranteed `null`
@@ -252,7 +254,7 @@ The API enforces strict server-side validation before returning:
 | :--- | :--- | :--- |
 | `"Yes"` | `"Manual Tracking"` | `"Manual Audit"` \| `"Title Deed Verification"` \| `"Self Certification"` |
 | `"Yes"` | `"Passive Tracking"` | `"Barcode Audit"` \| `"RFID Audit"` |
-| `"Yes"` | `"Active Tracking"` | `"GPS"` \| `"RTLS"` \| `"End Point Management"` |
+| `"Yes"` | `"Active Tracking"` | `"GPS"` \| `"RTLS"` |
 | `"No"` | `null` | `null` |
 | `"Not defined"` | `null` | `null` |
 
