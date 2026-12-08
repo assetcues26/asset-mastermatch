@@ -81,6 +81,7 @@ INPUT_ECHO_KEYS = (
     "SubCategoryId",
     "Cost",
     "Count",
+    "GenerationConfig",
 )
 
 # Pass-through identifiers returned on every row as-is (null when omitted).
@@ -91,6 +92,11 @@ _ALL_PASSTHROUGH_ID_ALIASES = _ASSET_ID_COMPACT_ALIASES | _STAGING_ID_COMPACT_AL
 MSG_FALLBACK_INDEX = "fallback_index"
 MSG_ASSET_NAME_REQUIRED = "AssetName is required"
 MSG_ASSET_NAME_TOO_LONG = "AssetName exceeds maximum length"
+MSG_ASSET_CLASS_ID_REQUIRED = "AssetClassId is required"
+MSG_ASSET_CLASS_ID_INVALID = "AssetClassId must be a whole number"
+MSG_GENERATION_CONFIG_REQUIRED = "GenerationConfig is required (Y or N)"
+MSG_GENERATION_CONFIG_INVALID = "GenerationConfig must be Y or N"
+MSG_GENERATION_DISABLED = "GenerationConfig is N; generation skipped"
 MSG_NO_CANDIDATES = "No master data candidates found"
 MSG_NO_ACCEPTABLE_MATCH = "No acceptable master match"
 MSG_EMBED_FAILED = "Failed to embed AssetName"
@@ -373,6 +379,71 @@ def _no_match_result(echoed: dict[str, Any], message: str) -> dict[str, Any]:
     }
 
 
+def _raw_asset_class_id(asset: dict[str, Any]) -> Any:
+    """Return the caller AssetClassId value, including compact key aliases."""
+    if "AssetClassId" in asset:
+        return asset.get("AssetClassId")
+    for key, value in asset.items():
+        if _compact_key(key) == "assetclassid":
+            return value
+    return None
+
+
+def _require_asset_class_id(asset: dict[str, Any]) -> tuple[int | None, str | None]:
+    """AssetClassId is mandatory. Returns (id, error_message)."""
+    if "AssetClassId" not in asset and not any(
+        _compact_key(key) == "assetclassid" for key in asset
+    ):
+        return None, MSG_ASSET_CLASS_ID_REQUIRED
+    raw = _raw_asset_class_id(asset)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None, MSG_ASSET_CLASS_ID_REQUIRED
+    parsed = to_int_or_none(raw)
+    if parsed is None:
+        return None, MSG_ASSET_CLASS_ID_INVALID
+    return parsed, None
+
+
+def _parse_generation_config(asset: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return (GenerationConfig Y|N, error_message).
+
+    Missing/blank defaults to ``Y`` so existing Excel/API clients keep generating.
+    Explicit ``N`` disables generation. Invalid non-empty values error.
+    """
+    raw = asset.get("GenerationConfig")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        # Accept common alias spellings from Excel / integrators.
+        for key, value in asset.items():
+            if _compact_key(key) == "generationconfig":
+                raw = value
+                break
+    if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+        return "Y", None
+    token = str(raw).strip().upper()
+    if token in {"Y", "YES", "TRUE", "1"}:
+        return "Y", None
+    if token in {"N", "NO", "FALSE", "0"}:
+        return "N", None
+    return None, MSG_GENERATION_CONFIG_INVALID
+
+
+def _generation_blocked_result(echoed: dict[str, Any]) -> dict[str, Any]:
+    """GenerationConfig=N and nothing usable in master.
+
+    Same result JSON shape as always: echo caller fields, ``master: null``, flags ``N``,
+    ``Message: null`` (no wipe/generation payload).
+    """
+    return {
+        **echoed,
+        "master": None,
+        "MatchFound": "N",
+        "MakeModelGenerated": "N",
+        "ModelGenerated": "N",
+        "SubCategoryGenerated": "N",
+        "Message": None,
+    }
+
+
 _HierarchyLink = tuple[int | None, str | None, int | None, str | None]
 _WIPE_HIERARCHY_CACHE_TTL_SEC = 300.0
 _wipe_hierarchy_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
@@ -562,8 +633,11 @@ def _generated_without_master(
     *,
     scoped_candidates: list[dict[str, Any]] | None = None,
     probe_embedding: list[float] | None = None,
+    allow_generation: bool = True,
 ) -> dict[str, Any]:
     """No master row fit. Generate MakeModel + Model + FAR attributes under caller hierarchy."""
+    if not allow_generation:
+        return _generation_blocked_result(echoed)
     if _deadline_hit(deadline):
         return _error_result(echoed, MSG_TIMED_OUT)
 
@@ -1141,6 +1215,7 @@ def _complete_match_from_candidate(
     force_generate_make_model: bool = False,
     force_generate_model: bool = False,
     llm_reviewed: bool = False,
+    allow_generation: bool = True,
 ) -> dict[str, Any]:
     """Keep taxonomy from chosen row; generate Make+Model or Model-only when missing/mismatched."""
     stored = safe_str(chosen.get("makemodel")) or ""
@@ -1162,6 +1237,20 @@ def _complete_match_from_candidate(
             or (stored_model_missing and _has_distinct_model_code_hint(asset_name, stored))
         )
         if not need_generate_model:
+            return {
+                **echoed,
+                "master": _master_from_candidate(
+                    chosen, make_model=stored, make_model_generated="N"
+                ),
+                "MatchFound": "Y",
+                "MakeModelGenerated": "N",
+                "ModelGenerated": "N",
+                "SubCategoryGenerated": "N",
+                "Message": None,
+            }
+
+        if not allow_generation:
+            # Found master MakeModel; do not invent Model — return catalog snapshot as-is.
             return {
                 **echoed,
                 "master": _master_from_candidate(
@@ -1255,6 +1344,9 @@ def _complete_match_from_candidate(
             "Message": None,
         }
 
+    if not allow_generation:
+        return _generation_blocked_result(echoed)
+
     if _deadline_hit(deadline):
         return _error_result(echoed, MSG_TIMED_OUT)
     try:
@@ -1343,6 +1435,7 @@ def _llm_review_match(
     debug: dict[str, Any] | None = None,
     *,
     probe_embedding: list[float] | None = None,
+    allow_generation: bool = True,
 ) -> dict[str, Any]:
     """LLM picks among above-threshold candidates; falls back to top-score on failure."""
     eligible = _candidates_above_threshold(
@@ -1365,6 +1458,7 @@ def _llm_review_match(
             deadline,
             scoped_candidates=candidates,
             probe_embedding=probe_embedding,
+            allow_generation=allow_generation,
         )
 
     llm: dict[str, Any] | None = None
@@ -1400,6 +1494,7 @@ def _llm_review_match(
                 deadline,
                 scoped_candidates=candidates,
                 probe_embedding=probe_embedding,
+                allow_generation=allow_generation,
             )
         return _complete_match_from_candidate(
             echoed,
@@ -1408,6 +1503,7 @@ def _llm_review_match(
             asset_description,
             request_id,
             deadline,
+            allow_generation=allow_generation,
         )
 
     if debug is not None:
@@ -1431,6 +1527,7 @@ def _llm_review_match(
             deadline,
             scoped_candidates=candidates,
             probe_embedding=probe_embedding,
+            allow_generation=allow_generation,
         )
     if index is None or index < 1 or index > len(eligible):
         logging.warning(
@@ -1457,6 +1554,7 @@ def _llm_review_match(
                 deadline,
                 scoped_candidates=candidates,
                 probe_embedding=probe_embedding,
+                allow_generation=allow_generation,
             )
         return _complete_match_from_candidate(
             echoed,
@@ -1465,6 +1563,7 @@ def _llm_review_match(
             asset_description,
             request_id,
             deadline,
+            allow_generation=allow_generation,
         )
 
     chosen = eligible[index - 1]
@@ -1485,6 +1584,7 @@ def _llm_review_match(
         force_generate_make_model=force_generate,
         force_generate_model=force_generate_model,
         llm_reviewed=True,
+        allow_generation=allow_generation,
     )
 
 
@@ -1636,6 +1736,7 @@ def _enforce_output_hierarchy_invariant(
     probe_embedding: list[float] | None,
     item_id: str,
     deadline: float | None,
+    allow_generation: bool = True,
 ) -> dict[str, Any]:
     """Final defense-in-depth invariant: master output MUST never break caller hierarchy."""
     master = result.get("master")
@@ -1691,6 +1792,7 @@ def _enforce_output_hierarchy_invariant(
         deadline,
         scoped_candidates=scoped_candidates,
         probe_embedding=probe_embedding,
+        allow_generation=allow_generation,
     )
 
 
@@ -1702,6 +1804,18 @@ def match_one_asset(
     deadline: float | None = None,
 ) -> dict[str, Any]:
     echoed = _echo_input(asset, customer_id)
+    generation_config, generation_config_error = _parse_generation_config(asset)
+    if generation_config_error:
+        return _error_result(echoed, generation_config_error)
+    # Normalize echoed flag to canonical Y/N.
+    echoed["GenerationConfig"] = generation_config
+    allow_generation = generation_config == "Y"
+
+    asset_class_id, asset_class_id_error = _require_asset_class_id(asset)
+    if asset_class_id_error:
+        return _error_result(echoed, asset_class_id_error)
+    echoed["AssetClassId"] = asset_class_id
+
     asset_name = normalize_text(asset.get("AssetName"))
     if not asset_name:
         return _error_result(echoed, MSG_ASSET_NAME_REQUIRED)
@@ -1715,7 +1829,6 @@ def match_one_asset(
     asset_description = normalize_text(asset.get("AssetDescription"))
 
     asset_class = safe_str(asset.get("AssetClass"))
-    asset_class_id = to_int_or_none(asset.get("AssetClassId"))
     category = safe_str(asset.get("Category"))
     category_id = to_int_or_none(asset.get("CategoryId"))
     sub_category = safe_str(asset.get("SubCategory"))
@@ -1727,6 +1840,7 @@ def match_one_asset(
         debug = {
             "item_id": item_id,
             "CustomerId": customer_id,
+            "GenerationConfig": generation_config,
             "AssetClass": asset_class,
             "AssetClassId": asset_class_id,
             "Category": category,
@@ -1756,6 +1870,7 @@ def match_one_asset(
     }
 
     candidates: list[dict[str, Any]] = []
+    probe_embedding: list[float] | None = None
     cleaned_desc_for_ctx = ""
     if USE_COMBINED_EMBED_QUERY:
         # Optional path: one embed of name + cleaned/truncated description.
@@ -1780,6 +1895,7 @@ def match_one_asset(
             return _finish_with_debug(_error_result(echoed, _message_for_embed_exc(exc)), debug)
         if not embedding:
             return _finish_with_debug(_error_result(echoed, MSG_EMBED_FAILED), debug)
+        probe_embedding = embedding
         if _deadline_hit(deadline):
             return _finish_with_debug(_error_result(echoed, MSG_TIMED_OUT), debug)
         try:
@@ -1796,6 +1912,7 @@ def match_one_asset(
             return _finish_with_debug(_error_result(echoed, _message_for_embed_exc(exc)), debug)
         if not name_embedding:
             return _finish_with_debug(_error_result(echoed, MSG_EMBED_FAILED), debug)
+        probe_embedding = name_embedding
         if debug is not None:
             debug["embed_queries"].append({"stage": "name", "text": asset_name})
 
@@ -1903,6 +2020,8 @@ def match_one_asset(
                 item_id,
                 MSG_NO_CANDIDATES,
                 deadline,
+                probe_embedding=probe_embedding,
+                allow_generation=allow_generation,
             ),
             debug,
         )
@@ -1918,6 +2037,8 @@ def match_one_asset(
                 item_id,
                 deadline,
                 debug=debug,
+                probe_embedding=probe_embedding,
+                allow_generation=allow_generation,
             ),
             debug,
         )
@@ -1940,6 +2061,8 @@ def match_one_asset(
                 MSG_NO_ACCEPTABLE_MATCH,
                 deadline,
                 scoped_candidates=candidates,
+                probe_embedding=probe_embedding,
+                allow_generation=allow_generation,
             ),
             debug,
         )
@@ -1956,6 +2079,7 @@ def match_one_asset(
             asset_description,
             item_id,
             deadline,
+            allow_generation=allow_generation,
         ),
         debug,
     )

@@ -85,3 +85,39 @@ def mock_llm(monkeypatch):
         )
 
     return _apply
+
+
+@pytest.fixture(autouse=True)
+def _default_generation_config_y(monkeypatch):
+    """Unit tests default GenerationConfig=Y unless the test sets it explicitly."""
+    import sys
+
+    import asset_master_match.services.match_service as ms
+
+    original = ms.match_one_asset
+
+    def _wrapped(asset: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if isinstance(asset, dict) and "GenerationConfig" not in asset:
+            asset = {**asset, "GenerationConfig": "Y"}
+        # Older tests omit AssetClassId. Production rejects that; keep them on the sample class.
+        if (
+            isinstance(asset, dict)
+            and "AssetClassId" not in asset
+            and not any(
+                str(key).replace("_", "").replace(" ", "").casefold() == "assetclassid"
+                for key in asset
+            )
+        ):
+            asset = {**asset, "AssetClassId": 1107}
+        return original(asset, **kwargs)
+
+    monkeypatch.setattr(ms, "match_one_asset", _wrapped)
+    # Tests often `from ... import match_one_asset` — rebind those module globals too.
+    for mod_name in (
+        "tests.test_match_service",
+        "tests.test_llm_review",
+        "tests.test_apply_llm_choice",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "match_one_asset"):
+            monkeypatch.setattr(mod, "match_one_asset", _wrapped)

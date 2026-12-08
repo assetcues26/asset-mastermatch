@@ -135,7 +135,7 @@ def test_match_one_no_pinecone_hits(mock_embedding, mock_pinecone, mock_llm):
     assert result["MakeModelGenerated"] == "Y"
     assert result["master"]["MakeModel"] == "Unknown device"
     assert result["master"]["MakeModelId"] is None
-    assert result["master"]["AssetClassId"] is None
+    assert result["master"]["AssetClassId"] == 1107
     assert "No master data" in result["Message"]
 
 
@@ -222,7 +222,7 @@ def test_match_one_returns_model_fields(mock_embedding, mock_pinecone, sample_ca
         ]
     )
     result = match_one_asset(
-        {"AssetName": "Asus test1 laptop"},
+        {"AssetName": "Asus test1 laptop", "AssetClassId": 4947},
         customer_id=1001,
         request_id="model-1",
     )
@@ -340,7 +340,7 @@ def test_match_one_without_description_embeds_name_only(
 
 def test_match_one_select_error_hides_exception(mock_embedding, mock_pinecone, monkeypatch):
     mock_embedding()
-    mock_pinecone([{"customerid": 1004, "makemodel": "N/A", "score": 0.8}])
+    mock_pinecone([{"customerid": 1004, "assetclassid": 1107, "makemodel": "N/A", "score": 0.8}])
 
     def _boom(*_a, **_k):
         raise RuntimeError("GEMINI_API_KEY environment variable not set.")
@@ -382,7 +382,7 @@ def test_match_one_embed_unavailable(monkeypatch):
 
 def test_match_one_select_unavailable(mock_embedding, mock_pinecone, monkeypatch):
     mock_embedding()
-    mock_pinecone([{"customerid": 1004, "makemodel": "N/A", "score": 0.8}])
+    mock_pinecone([{"customerid": 1004, "assetclassid": 1107, "makemodel": "N/A", "score": 0.8}])
 
     def _boom(*_a, **_k):
         raise RuntimeError("503 UNAVAILABLE high demand")
@@ -401,7 +401,7 @@ def test_match_one_select_unavailable(mock_embedding, mock_pinecone, monkeypatch
 
 def test_match_one_select_rate_limited(mock_embedding, mock_pinecone, monkeypatch):
     mock_embedding()
-    mock_pinecone([{"customerid": 1004, "makemodel": "NA", "score": 0.8}])
+    mock_pinecone([{"customerid": 1004, "assetclassid": 1107, "makemodel": "NA", "score": 0.8}])
 
     def _boom(*_a, **_k):
         raise RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded")
@@ -450,7 +450,7 @@ def test_match_one_rejects_weak_score(mock_embedding, mock_pinecone, mock_llm, s
     assert result["MakeModelGenerated"] == "Y"
     assert result["master"]["MakeModel"] == "Project Salary"
     assert result["master"]["MakeModelId"] is None
-    assert result["master"]["CategoryId"] is None
+    assert result["master"]["CategoryId"] == 1039
     assert result["Message"] == "No acceptable master match"
 
 
@@ -1147,6 +1147,7 @@ def test_never_recommends_outside_caller_asset_class_or_category(
         {
             "AssetName": "Dell Latitude 5440 Laptop",
             "AssetClass": "Furniture & Fixture",
+            "AssetClassId": 1002,
             "Category": "Furniture",
         },
         customer_id=1158,
@@ -1155,7 +1156,7 @@ def test_never_recommends_outside_caller_asset_class_or_category(
     assert result["MatchFound"] == "N"
     assert result["master"]["AssetClass"] == "Furniture & Fixture"
     assert result["master"]["Category"] == "Furniture"
-    assert result["master"]["AssetClassId"] is None
+    assert result["master"]["AssetClassId"] == 1002
     assert result["master"]["CategoryId"] is None
     assert result["master"]["SubCategoryId"] is None
     assert result["master"]["MakeModel"] == "Dell"
@@ -1223,6 +1224,7 @@ def test_no_category_given_rejects_other_subcategory_and_generates_under_mapped_
     result = match_one_asset(
         {
             "AssetClass": "Furniture & Fixture",
+            "AssetClassId": 1002,
             "AssetName": "Featherlite Liberate High Back Chair",
         },
         customer_id=1158,
@@ -1278,6 +1280,7 @@ def test_rescues_makemodel_record_when_catalog_model_is_missing_and_score_border
     result = match_one_asset(
         {
             "AssetClass": "Office Equipment",
+            "AssetClassId": 1000,
             "AssetName": "HP Color LaserJet Enterprise Flow MFP M681f Printer",
         },
         customer_id=1158,
@@ -1294,3 +1297,151 @@ def test_rescues_makemodel_record_when_catalog_model_is_missing_and_score_border
     assert result["master"]["MakeModelId"] == 2626
     assert result["master"]["Model"] == "Color LaserJet Enterprise Flow MFP M681f"
     assert result["master"]["ModelId"] is None
+
+
+def test_wipe_maps_category_under_assetclass_when_zero_hits(
+    mock_embedding, mock_pinecone, mock_llm, monkeypatch
+):
+    """AssetClass-only + no Pinecone hits must still discover mapped Category via probe embed."""
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm(
+        {
+            "make_model": "Fenner",
+            "model": "FGC-5",
+            "mapped_category_index": 1,
+            "audit_indicator": "Yes",
+            "tracking_method": "Passive Tracking",
+            "audit_method": "Barcode Audit",
+            "split": "Y",
+        }
+    )
+
+    def _fake_discover(*_a, **_k):
+        return [
+            {
+                "assetclass": "FA-Spares",
+                "assetclassid": 2616,
+                "category": "Mechanical Spares",
+                "categoryid": 9001,
+                "categoryname": "Mechanical Spares",
+                "score": 0.1,
+            },
+            {
+                "assetclass": "FA-Spares",
+                "assetclassid": 2616,
+                "category": "Electrical Spares",
+                "categoryid": 9002,
+                "categoryname": "Electrical Spares",
+                "score": 0.1,
+            },
+        ]
+
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service._discover_scoped_hierarchy_rows",
+        _fake_discover,
+    )
+    result = match_one_asset(
+        {
+            "AssetName": "FA-Spares",
+            "AssetDescription": "GEAR COUPLING FGC-5 FENNER",
+            "AssetClass": "FA-Spares",
+            "AssetClassId": 2616,
+        },
+        customer_id=1045,
+        request_id="wipe-map-cat",
+    )
+    assert result["MatchFound"] == "N"
+    assert result["Message"] == "No master data candidates found"
+    assert result["master"]["AssetClassId"] == 2616
+    assert result["master"]["Category"] == "Mechanical Spares"
+    assert result["master"]["CategoryId"] == 9001
+
+
+def test_asset_class_id_required():
+    missing = match_one_asset(
+        {"AssetName": "Ambulance", "AssetClassId": None},
+        customer_id=1001,
+        request_id="acid-missing",
+    )
+    assert missing.get("Error") is True
+    assert missing["Message"] == "AssetClassId is required"
+    assert missing["master"] is None
+
+    invalid = match_one_asset(
+        {"AssetName": "Ambulance", "AssetClassId": "Vehicles"},
+        customer_id=1001,
+        request_id="acid-invalid",
+    )
+    assert invalid.get("Error") is True
+    assert invalid["Message"] == "AssetClassId must be a whole number"
+    assert invalid["master"] is None
+
+
+def test_generation_config_blank_defaults_to_y(mock_embedding, mock_pinecone, mock_llm):
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm({"make_model": "Ambulance"})
+    result = match_one_asset(
+        {"AssetName": "Ambulance", "GenerationConfig": ""},
+        customer_id=1001,
+        request_id="gc-empty",
+    )
+    assert result.get("Error") is not True
+    assert result["GenerationConfig"] == "Y"
+    assert result["MatchFound"] == "N"
+    assert result["MakeModelGenerated"] == "Y"
+
+
+def test_generation_config_n_no_hits_echoes_input_same_shape(
+    mock_embedding, mock_pinecone, mock_llm
+):
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm({"make_model": "SHOULD_NOT_BE_USED"})
+    result = match_one_asset(
+        {
+            "AssetName": "Ambulance",
+            "AssetDescription": "Emergency vehicle",
+            "AssetClass": "Vehicles",
+            "AssetClassId": 2024,
+            "Category": "Vehicles.",
+            "CategoryId": 1397,
+            "GenerationConfig": "N",
+        },
+        customer_id=1001,
+        request_id="gc-n",
+    )
+    assert result["GenerationConfig"] == "N"
+    assert result["AssetName"] == "Ambulance"
+    assert result["AssetClass"] == "Vehicles"
+    assert result["AssetClassId"] == 2024
+    assert result["Category"] == "Vehicles."
+    assert result["CategoryId"] == 1397
+    assert result["master"] is None
+    assert result["MatchFound"] == "N"
+    assert result["MakeModelGenerated"] == "N"
+    assert result["ModelGenerated"] == "N"
+    assert result["SubCategoryGenerated"] == "N"
+    assert result["Message"] is None
+    assert "Error" not in result
+
+
+def test_generation_config_n_catalog_match_same_shape(
+    mock_embedding, mock_pinecone, sample_candidate
+):
+    mock_embedding()
+    mock_pinecone([sample_candidate])
+    result = match_one_asset(
+        {"AssetName": "8 gb ram", "GenerationConfig": "N"},
+        customer_id=1004,
+        request_id="gc-n-match",
+    )
+    assert result["GenerationConfig"] == "N"
+    assert result["MatchFound"] == "Y"
+    assert result["MakeModelGenerated"] == "N"
+    assert result["ModelGenerated"] == "N"
+    assert result["SubCategoryGenerated"] == "N"
+    assert result["master"]["MakeModel"] == "8 gb ram"
+    assert result["master"]["MakeModelId"] == 10338
+    assert result["Message"] is None

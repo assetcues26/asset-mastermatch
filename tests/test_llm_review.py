@@ -115,7 +115,7 @@ def test_llm_review_index_zero_wipes_and_generates_make_model(
     assert result["SubCategoryGenerated"] == "N"
     assert result["master"]["MakeModel"] == "Generic building works"
     assert result["master"]["SubCategory"] is None
-    assert result["master"]["CategoryId"] is None
+    assert result["master"]["CategoryId"] == 1039
     assert "No acceptable" in result["Message"]
     assert len(calls) == 2
 
