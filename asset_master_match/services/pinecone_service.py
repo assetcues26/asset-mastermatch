@@ -15,6 +15,7 @@ from asset_master_match.core.config import (
     PINECONE_INDEX_NAME,
     PINECONE_TOP_K,
 )
+from asset_master_match.services.billing_ledger import record as record_billing
 from asset_master_match.utils.helpers import (
     hierarchy_labels_match,
     normalize_hierarchy_label,
@@ -45,6 +46,22 @@ def get_pinecone_index():
             _index = pc.Index(index_name)
             logging.info("Pinecone index '%s' connected", index_name)
         return _index
+
+
+def _record_pinecone_query(results: Any) -> None:
+    usage = results.get("usage") if isinstance(results, dict) else getattr(results, "usage", None)
+    read_units = None
+    if isinstance(usage, dict):
+        read_units = usage.get("read_units", usage.get("readUnits"))
+    elif usage is not None:
+        read_units = getattr(usage, "read_units", None)
+        if read_units is None:
+            read_units = getattr(usage, "readUnits", None)
+    record_billing(
+        component="pinecone_query",
+        read_units=read_units,
+        usage_missing=read_units is None,
+    )
 
 
 def _text_filter_clause(field: str, value: str | None) -> dict[str, Any] | None:
@@ -190,6 +207,7 @@ def _supplement_taxonomy_by_labels(
                 include_metadata=True,
                 timeout=PINECONE_CALL_TIMEOUT_SEC,
             )
+            _record_pinecone_query(res)
             rows.extend(_matches_from_response(res))
     if safe_str(category):
         clause = _text_filter_clause("category", category)
@@ -201,6 +219,7 @@ def _supplement_taxonomy_by_labels(
                 include_metadata=True,
                 timeout=PINECONE_CALL_TIMEOUT_SEC,
             )
+            _record_pinecone_query(res)
             rows.extend(_matches_from_response(res))
     return rows
 
@@ -350,6 +369,7 @@ def _customer_taxonomy_rows(
         include_metadata=True,
         timeout=PINECONE_CALL_TIMEOUT_SEC,
     )
+    _record_pinecone_query(res)
     rows = _matches_from_response(res)
     deduped: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
@@ -503,6 +523,7 @@ def query_masterdata(
         include_metadata=True,
         timeout=PINECONE_CALL_TIMEOUT_SEC,
     )
+    _record_pinecone_query(results)
     elapsed_ms = (time.time() - start) * 1000
     candidates = _matches_from_response(results)
 
@@ -532,6 +553,7 @@ def query_masterdata(
             include_metadata=True,
             timeout=PINECONE_CALL_TIMEOUT_SEC,
         )
+        _record_pinecone_query(fb_results)
         candidates = _matches_from_response(fb_results)
         fb_had_customer_rows = bool(candidates)
 
@@ -579,6 +601,7 @@ def query_masterdata(
                 include_metadata=True,
                 timeout=PINECONE_CALL_TIMEOUT_SEC,
             )
+            _record_pinecone_query(targeted_results)
             kept = _filter_in_scope(_matches_from_response(targeted_results))
 
     if len(kept) != len(candidates) and not (

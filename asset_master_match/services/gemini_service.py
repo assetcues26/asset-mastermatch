@@ -24,6 +24,7 @@ from asset_master_match.core.config import (
     MAX_PROMPT_LENGTH,
     clamp_output_tokens,
 )
+from asset_master_match.services.billing_ledger import record as record_billing
 
 _client: genai.Client | None = None
 _client_lock = threading.Lock()
@@ -64,6 +65,49 @@ def _retry_select(exc: BaseException) -> bool:
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         return True
     return getattr(exc, "code", None) in _RETRYABLE_STATUS_CODES
+
+
+def _usage_int(meta: Any, name: str) -> int | None:
+    if meta is None:
+        return None
+    value = meta.get(name) if isinstance(meta, dict) else getattr(meta, name, None)
+    if value is None:
+        return None
+    return int(value)
+
+
+def _record_generate_usage(response: Any, model: str) -> None:
+    meta = getattr(response, "usage_metadata", None)
+    response_tokens = _usage_int(meta, "candidates_token_count")
+    if response_tokens is None:
+        response_tokens = _usage_int(meta, "response_token_count")
+    prompt_tokens = _usage_int(meta, "prompt_token_count")
+    total_tokens = _usage_int(meta, "total_token_count")
+    record_billing(
+        component="gemini_generate",
+        model=model,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=_usage_int(meta, "cached_content_token_count"),
+        response_tokens=response_tokens,
+        thoughts_tokens=_usage_int(meta, "thoughts_token_count"),
+        total_tokens=total_tokens,
+        usage_missing=meta is None or prompt_tokens is None or response_tokens is None or total_tokens is None,
+    )
+
+
+def _embed_token_count(result: Any, model: str, text: str) -> tuple[int | None, str]:
+    embeddings = getattr(result, "embeddings", None) or []
+    stats = getattr(embeddings[0], "statistics", None) if embeddings else None
+    from_stats = getattr(stats, "token_count", None) if stats is not None else None
+    if from_stats is not None:
+        return int(from_stats), "embed_statistics"
+    if os.getenv("BILLING_COUNT_EMBED_TOKENS", "").strip() != "1":
+        return None, "missing"
+    counted = get_genai_client().models.count_tokens(model=model, contents=text)
+    total = getattr(counted, "total_tokens", None)
+    if total is None:
+        return None, "missing"
+    return int(total), "count_tokens"
 
 
 def parse_json_response(text: str) -> dict[str, Any]:
@@ -116,6 +160,7 @@ def generate_json(
     )
     elapsed_ms = (time.time() - start) * 1000
     text = getattr(response, "text", None) or ""
+    _record_generate_usage(response, model)
     logging.info(
         "[%s] Gemini select done in %.0fms model=%s chars=%s",
         request_id,
@@ -142,11 +187,66 @@ def generate_embedding(text: str, request_id: str = "") -> list[float]:
     )
     elapsed_ms = (time.time() - start) * 1000
     values = list(result.embeddings[0].values)
+    token_count, token_source = _embed_token_count(result, model, text)
+    record_billing(
+        component="gemini_embed",
+        model=model,
+        prompt_tokens=token_count,
+        token_source=token_source,
+        usage_missing=token_count is None,
+    )
     logging.info(
-        "[%s] Embedding done in %.0fms dims=%s text_len=%s",
+        "[%s] Embedding done in %.0fms dims=%s text_len=%s tokens=%s source=%s",
         request_id,
         elapsed_ms,
         len(values),
         len(text),
+        token_count,
+        token_source,
     )
     return values
+
+
+def generate_embeddings(texts: list[str], request_id: str = "") -> list[list[float]]:
+    """Embed every text in one request. Order matches ``texts``."""
+    if not texts:
+        return []
+    model = EMBEDDING_MODEL_NAME
+    if model.startswith("models/"):
+        model = model[len("models/") :]
+    client = get_genai_client()
+    start = time.time()
+    result = client.models.embed_content(
+        model=model,
+        contents=texts,
+        config=types.EmbedContentConfig(
+            output_dimensionality=EMBEDDING_DIMENSION,
+            http_options=_http_options(EMBED_CALL_TIMEOUT_SEC),
+        ),
+    )
+    elapsed_ms = (time.time() - start) * 1000
+    vectors = [list(item.values) for item in (result.embeddings or [])]
+    if len(vectors) != len(texts):
+        raise ValueError(f"Embedding count {len(vectors)} != {len(texts)}")
+    token_count = 0
+    saw_tokens = False
+    for item in result.embeddings or []:
+        stats = getattr(item, "statistics", None)
+        count = getattr(stats, "token_count", None) if stats is not None else None
+        if count is not None:
+            token_count += int(count)
+            saw_tokens = True
+    record_billing(
+        component="gemini_embed",
+        model=model,
+        prompt_tokens=token_count if saw_tokens else None,
+        token_source="embed_batch",
+        usage_missing=not saw_tokens,
+    )
+    logging.info(
+        "[%s] Embedding batch done in %.0fms count=%s",
+        request_id,
+        elapsed_ms,
+        len(vectors),
+    )
+    return vectors

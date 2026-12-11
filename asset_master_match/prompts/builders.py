@@ -138,8 +138,9 @@ def build_wipe_master_prompt(
     *,
     asset: Mapping[str, Any] | None = None,
     mapped_categories: list[tuple[int | None, str]] | None = None,
+    existing_subcategories: list[str] | None = None,
 ) -> str:
-    """Wipe-path prompt: MakeModel + AuditIndicator + TrackingMethod + AuditMethod + Split."""
+    """One wipe call: MakeModel, Model, and SubCategory. Audit and split stay in code."""
     desc = _field(asset_description, MAX_PROMPT_FIELD_LENGTH)
     if mapped_categories:
         cat_lines = [
@@ -149,10 +150,26 @@ def build_wipe_master_prompt(
         mapped_str = "\n".join(cat_lines)
     else:
         mapped_str = "(none)"
+    if existing_subcategories:
+        sub_str = "\n".join(
+            _field(label, MAX_PROMPT_FIELD_LENGTH)
+            for label in existing_subcategories
+            if _field(label, MAX_PROMPT_FIELD_LENGTH)
+        )
+    else:
+        sub_str = ""
+    asset_class = ""
+    category = ""
+    if isinstance(asset, Mapping):
+        asset_class = _field(asset.get("AssetClass"), MAX_PROMPT_FIELD_LENGTH)
+        category = _field(asset.get("Category"), MAX_PROMPT_FIELD_LENGTH)
     return load_prompt(
         "generate_wipe_master.md",
         asset_name=_field(asset_name, MAX_ASSET_NAME_LENGTH) or "(empty)",
         asset_description=desc or "(none)",
+        asset_class=asset_class or "(none)",
+        category=category or "(none)",
         asset_context=format_asset_context_for_prompt(asset),
         mapped_categories=mapped_str,
+        existing_subcategories=sub_str or "(none)",
     )

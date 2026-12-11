@@ -667,7 +667,8 @@ def test_past_deadline_skips_embed(monkeypatch):
 def test_batch_deadline_returns_finished_rows(make_http_request, monkeypatch):
     monkeypatch.setattr(match_service, "BATCH_DEADLINE_SEC", 0.4)
 
-    def _match(asset, *, customer_id, request_id, deadline=None):
+    def _match(asset, *, customer_id, request_id, deadline=None, primary_embedding=None):
+        del primary_embedding
         if asset["AssetName"] == "slow":
             time.sleep(2)
         return {
@@ -869,9 +870,9 @@ def test_wipe_populates_tracking_and_split_fields_for_laptop(
     assert master["MakeModelId"] is None
     assert master["Model"] == "MacBook Pro 14 M3"
     assert master["ModelId"] is None
-    assert master["AuditIndicator"] == "Yes"
-    assert master["TrackingMethod"] == "Passive Tracking"
-    assert master["AuditMethod"] == "Barcode Audit"
+    assert master["AuditIndicator"] == "YES"
+    assert master["TrackingMethod"] == "Direct Tracking"
+    assert master["AuditMethod"] == "BARCODE"
     # Count=1 still returns Split="Y" because Laptop is a splittable asset type.
     assert master["Split"] == "Y"
 
@@ -901,7 +902,7 @@ def test_wipe_measurable_uom_vetoes_split_to_n(mock_embedding, mock_pinecone, mo
     assert master["MakeModel"] == "Granulated Sugar"
     assert master["Model"] is None
     assert master["ModelId"] is None
-    assert master["AuditIndicator"] == "No"
+    assert master["AuditIndicator"] == "NO"
     assert master["TrackingMethod"] is None
     assert master["AuditMethod"] is None
     assert master["Split"] == "N"
@@ -927,9 +928,9 @@ def test_wipe_rejects_model_audit_pair_and_uses_asset_rules(
         request_id="wipe-oven-barcode",
     )
     master = result["master"]
-    assert master["AuditIndicator"] == "Yes"
-    assert master["TrackingMethod"] == "Passive Tracking"
-    assert master["AuditMethod"] == "Barcode Audit"
+    assert master["AuditIndicator"] == "YES"
+    assert master["TrackingMethod"] == "Direct Tracking"
+    assert master["AuditMethod"] == "BARCODE"
     assert master["Split"] == "Y"
 
 
@@ -1208,16 +1209,11 @@ def test_no_category_given_rejects_other_subcategory_and_generates_under_mapped_
     def _llm(prompt, request_id=""):
         if "candidate_index" in prompt and "Candidates" in prompt:
             return {"candidate_index": 0, "make_model_generated": "N", "model_generated": "N"}
-        if "sub_category" in prompt and "<asset_class>" in prompt:
-            seen_subcat_prompts.append(prompt)
-            return {"sub_category": "Executive Chair"}
+        seen_subcat_prompts.append(prompt)
         return {
             "make_model": "Featherlite",
             "model": "Liberate High Back",
-            "audit_indicator": "Yes",
-            "tracking_method": "Passive Tracking",
-            "audit_method": "Barcode Audit",
-            "split": "Y",
+            "sub_category": "Executive Chair",
         }
 
     monkeypatch.setattr(match_service, "generate_json", _llm)
@@ -1246,7 +1242,7 @@ def test_no_category_given_rejects_other_subcategory_and_generates_under_mapped_
     assert master["MakeModelId"] is None
     assert master["Model"] == "Liberate High Back"
     assert master["ModelId"] is None
-    assert seen_subcat_prompts
+    assert len(seen_subcat_prompts) == 1
     assert "<asset_class>\nFurniture & Fixture\n</asset_class>" in seen_subcat_prompts[0]
     assert "<category>\nFurniture\n</category>" in seen_subcat_prompts[0]
 
@@ -1445,3 +1441,608 @@ def test_generation_config_n_catalog_match_same_shape(
     assert result["master"]["MakeModel"] == "8 gb ram"
     assert result["master"]["MakeModelId"] == 10338
     assert result["Message"] is None
+
+
+def _filled_asset(**overrides):
+    asset = {
+        "AssetName": "S-Link SG108 Switch",
+        "AssetClass": "Office Equipment",
+        "AssetClassId": 1667,
+        "Category": "IT Assets",
+        "CategoryId": 1201,
+        "SubCategory": "Switch",
+        "SubCategoryId": 9680,
+        "MakeModel": "S-Link",
+        "MakeModelId": 88001,
+        "Model": "SG108",
+        "ModelId": 88002,
+        "GenerationConfig": "Y",
+    }
+    asset.update(overrides)
+    return asset
+
+
+def test_filled_master_skips_every_external_call(monkeypatch):
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("filled master must not call embed, search, or generation")
+
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_embedding", _boom
+    )
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_embeddings", _boom
+    )
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.query_masterdata", _boom
+    )
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_json", _boom
+    )
+    result = match_one_asset(
+        _filled_asset(),
+        customer_id=1026,
+        request_id="filled",
+    )
+    master = result["master"]
+    assert master["AssetClass"] == "Office Equipment"
+    assert master["AssetClassId"] == 1667
+    assert master["Category"] == "IT Assets"
+    assert master["CategoryId"] == 1201
+    assert master["SubCategory"] == "Switch"
+    assert master["SubCategoryId"] == 9680
+    assert master["MakeModel"] == "S-Link"
+    assert master["MakeModelId"] == 88001
+    assert master["Model"] == "SG108"
+    assert master["ModelId"] == 88002
+    assert "AuditIndicator" not in master
+    assert result["MatchFound"] == "Y"
+    assert result["MakeModelGenerated"] == "N"
+    assert result["ModelGenerated"] == "N"
+    assert result["SubCategoryGenerated"] == "N"
+    assert result["Message"] is None
+    assert "Error" not in result
+
+
+def test_filled_master_accepts_make_alias_and_blank_model(monkeypatch):
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("filled master must not call embed, search, or generation")
+
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_embedding", _boom
+    )
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.query_masterdata", _boom
+    )
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_json", _boom
+    )
+    asset = _filled_asset(GenerationConfig="N")
+    del asset["MakeModel"]
+    del asset["Model"]
+    del asset["ModelId"]
+    asset["Make"] = "S-Link"
+    result = match_one_asset(asset, customer_id=1026, request_id="filled-make")
+    assert result["GenerationConfig"] == "N"
+    assert result["master"]["MakeModel"] == "S-Link"
+    assert result["master"]["MakeModelId"] == 88001
+    assert result["master"]["Model"] is None
+    assert result["master"]["ModelId"] is None
+    assert result["MatchFound"] == "Y"
+    assert result["ModelGenerated"] == "N"
+
+
+def test_placeholder_make_still_searches(mock_embedding, mock_pinecone, mock_llm):
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm({"make_model": "S-Link", "model": "SG108", "sub_category": "Switch"})
+    result = match_one_asset(
+        _filled_asset(MakeModel="NA", Model=None, ModelId=None, MakeModelId=None),
+        customer_id=1026,
+        request_id="placeholder-make",
+    )
+    assert result["MatchFound"] == "N"
+    assert result["MakeModelGenerated"] == "Y"
+
+
+def test_missing_subcategory_still_searches(mock_embedding, mock_pinecone, mock_llm):
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm({"make_model": "S-Link", "model": "SG108", "sub_category": "Switch"})
+    asset = _filled_asset()
+    del asset["SubCategory"]
+    del asset["SubCategoryId"]
+    result = match_one_asset(asset, customer_id=1026, request_id="no-sub")
+    assert result["MatchFound"] == "N"
+    assert result["MakeModelGenerated"] == "Y"
+    assert result["master"]["MakeModelId"] is None
+
+
+def test_batch_does_not_embed_a_filled_master(make_http_request, monkeypatch, mock_pinecone):
+    seen: list[str] = []
+
+    def _embed_many(texts, request_id=""):
+        del request_id
+        seen.extend(texts)
+        return [[0.2] * 8 for _ in texts]
+
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_embeddings",
+        _embed_many,
+    )
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_embedding",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("single embed")),
+    )
+    mock_pinecone([])
+    filled = _filled_asset(AssetName="Already filled switch")
+    resp = run_asset_master_match(
+        make_http_request(
+            {
+                "CustomerId": 1026,
+                "assets": [
+                    filled,
+                    {"AssetName": "Needs search one", "AssetClassId": 1667, "GenerationConfig": "N"},
+                    {"AssetName": "Needs search two", "AssetClassId": 1667, "GenerationConfig": "N"},
+                ],
+            }
+        )
+    )
+    body = _body(resp)
+    assert resp.status_code == 200
+    assert seen == ["Needs search one", "Needs search two"]
+    echoed = body["results"][0]
+    assert echoed["master"]["MakeModel"] == "S-Link"
+    assert echoed["master"]["SubCategoryId"] == 9680
+    assert echoed["MatchFound"] == "Y"
+    assert body["results"][1]["master"] is None
+    assert body["results"][2]["master"] is None
+
+
+def test_new_master_creation_allowed_n_does_not_generate(
+    make_http_request, mock_embedding, mock_pinecone, monkeypatch
+):
+    mock_embedding()
+    mock_pinecone([])
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("N must not generate")
+
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_json",
+        _boom,
+    )
+    resp = run_asset_master_match(
+        make_http_request(
+            {
+                "CustomerId": 1004,
+                "NewMasterCreationAllowed": "N",
+                "assets": [
+                    {
+                        "AssetName": "Fieat Car",
+                        "AssetClass": "CAR",
+                        "AssetClassId": 5748,
+                        "CategoryId": 3017,
+                        "StagingId": 24412727,
+                    }
+                ],
+            }
+        )
+    )
+    assert resp.status_code == 200
+    row = _body(resp)["results"][0]
+    assert row["master"] is None
+    assert row["NewMasterCreationAllowed"] == "N"
+    assert row["GenerationConfig"] == "N"
+    assert row["MatchFound"] == "N"
+    assert row["MakeModelGenerated"] == "N"
+    assert row["ModelGenerated"] == "N"
+    assert row["SubCategoryGenerated"] == "N"
+    assert row["Message"] is None
+    assert row["StagingId"] == 24412727
+    assert "Error" not in row
+
+
+def test_new_master_creation_allowed_invalid_rejects_request(make_http_request):
+    resp = run_asset_master_match(
+        make_http_request(
+            {
+                "CustomerId": 1004,
+                "NewMasterCreationAllowed": "maybe",
+                "assets": [{"AssetName": "Fieat Car", "AssetClassId": 5748}],
+            }
+        )
+    )
+    assert resp.status_code == 400
+    assert _body(resp)["error"] == "NewMasterCreationAllowed must be Y or N"
+
+
+def test_asset_flag_overrides_batch_creation_flag(
+    make_http_request, mock_embedding, mock_pinecone, mock_llm
+):
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm({"make_model": "Fiat", "model": None, "sub_category": "Car"})
+    resp = run_asset_master_match(
+        make_http_request(
+            {
+                "CustomerId": 1004,
+                "NewMasterCreationAllowed": "N",
+                "assets": [
+                    {
+                        "AssetName": "Fieat Car",
+                        "AssetClassId": 5748,
+                        "GenerationConfig": "Y",
+                    }
+                ],
+            }
+        )
+    )
+    row = _body(resp)["results"][0]
+    assert row["GenerationConfig"] == "Y"
+    assert row["NewMasterCreationAllowed"] == "Y"
+    assert row["MakeModelGenerated"] == "Y"
+    assert row["master"]["MakeModel"] == "Fiat"
+
+
+def test_filled_row_skips_calls_when_creation_is_off(make_http_request, monkeypatch):
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("filled row must not call embed, search, or generation")
+
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_embedding", _boom
+    )
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_embeddings", _boom
+    )
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.query_masterdata", _boom
+    )
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_json", _boom
+    )
+    asset = _filled_asset()
+    del asset["GenerationConfig"]
+    resp = run_asset_master_match(
+        make_http_request(
+            {
+                "CustomerId": 1026,
+                "NewMasterCreationAllowed": "N",
+                "assets": [asset],
+            }
+        )
+    )
+    row = _body(resp)["results"][0]
+    assert resp.status_code == 200
+    assert row["master"]["MakeModel"] == "S-Link"
+    assert row["master"]["SubCategory"] == "Switch"
+    assert row["MatchFound"] == "Y"
+    assert row["NewMasterCreationAllowed"] == "N"
+    assert row["MakeModelGenerated"] == "N"
+
+
+def test_caller_complete_without_model_searches_and_generates_model_under_y(
+    mock_embedding, mock_pinecone, mock_llm
+):
+    """QA #10: SubCategory + Make present, Model blank under Y must not skip model generation."""
+    mock_embedding()
+    mock_pinecone(
+        [
+            {
+                "customerid": 1026,
+                "assetclass": "Office Equipment",
+                "assetclassid": 1667,
+                "category": "IT Assets",
+                "categoryid": 1201,
+                "subcategory": "Switch",
+                "subcategoryid": 9680,
+                "makemodel": "S-Link",
+                "makemodelid": 88001,
+                "model": None,
+                "modelid": None,
+                "score": 0.91,
+            }
+        ]
+    )
+    mock_llm({"model": "SG108"})
+    asset = _filled_asset(AssetName="S-Link SG108 Switch", GenerationConfig="Y")
+    del asset["Model"]
+    del asset["ModelId"]
+    result = match_one_asset(asset, customer_id=1026, request_id="qa-10-blank-model")
+    assert result["MatchFound"] == "Y"
+    assert result["MakeModelGenerated"] == "N"
+    assert result["ModelGenerated"] == "Y"
+    assert result["master"]["MakeModel"] == "S-Link"
+    assert result["master"]["Model"] == "SG108"
+
+
+def test_master_model_is_kept_for_partial_family_and_compact_matches(
+    mock_embedding, mock_pinecone, monkeypatch, sample_candidate
+):
+    """QA #11: Catalog Make+Model should be reused on family/compact/caller-Model matches."""
+    mock_embedding()
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_json",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should keep catalog Model")),
+    )
+
+    cases = [
+        ("Dell", "Latitude 5440", "Laptop", {"AssetName": "Dell Latitude"}),
+        ("HP", "LaserJet Pro M404dn", "Printer", {"AssetName": "HP M404dn Printer"}),
+        ("S-Link", "SG-108", "Switch", {"AssetName": "S-Link SG108"}),
+        ("Dell", "Latitude 5440", "Laptop", {"AssetName": "Dell Laptop", "Model": "Latitude 5440"}),
+    ]
+    for make, model, sub, payload in cases:
+        mock_pinecone(
+            [
+                {
+                    **sample_candidate,
+                    "subcategory": sub,
+                    "makemodel": make,
+                    "makemodelid": 501,
+                    "model": model,
+                    "modelid": 901,
+                    "score": 0.90,
+                }
+            ]
+        )
+        res = match_one_asset(payload, customer_id=1072, request_id="qa-11-keep-model")
+        assert res["MatchFound"] == "Y"
+        assert res["ModelGenerated"] == "N"
+        assert res["master"]["Model"] == model
+        assert res["master"]["ModelId"] == 901
+
+
+def test_class_id_multi_category_reuses_subcategory_after_category_pick(
+    mock_embedding, mock_llm, monkeypatch
+):
+    """QA #7: Re-fetch/filter subcategories under the LLM-picked category so existing ones are reused."""
+    from asset_master_match.services import match_service as ms
+
+    ms._wipe_hierarchy_cache.clear()
+    mock_embedding()
+    class_rows = [
+        {
+            "customerid": 1026,
+            "assetclass": "IT Equipment",
+            "assetclassid": 1667,
+            "category": "Computers",
+            "categoryid": 1001,
+            "subcategory": "Laptop",
+            "subcategoryid": 5001,
+            "score": 0.40,
+        },
+        {
+            "customerid": 1026,
+            "assetclass": "IT Equipment",
+            "assetclassid": 1667,
+            "category": "Networking",
+            "categoryid": 1002,
+            "subcategory": "Router",
+            "subcategoryid": 5002,
+            "score": 0.39,
+        },
+    ]
+    networking_rows = [
+        {
+            "customerid": 1026,
+            "assetclass": "IT Equipment",
+            "assetclassid": 1667,
+            "category": "Networking",
+            "categoryid": 1002,
+            "subcategory": "Network Switch",
+            "subcategoryid": 5099,
+            "score": 0.42,
+        }
+    ]
+
+    def _fake_query(*_args, **kwargs):
+        if kwargs.get("category_id") == 1002:
+            return networking_rows
+        if kwargs.get("top_k", 0) >= 100:
+            return class_rows
+        return []
+
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.query_masterdata",
+        _fake_query,
+    )
+    mock_llm(
+        {
+            "mapped_category_index": 2,
+            "make_model": "Mercusys",
+            "model": "MS108G",
+            "sub_category": "Network Switch",
+        }
+    )
+    result = match_one_asset(
+        {"AssetName": "Mercusys MS108G", "AssetClassId": 1667, "GenerationConfig": "Y"},
+        customer_id=1026,
+        request_id="qa-7-reuse-sub",
+    )
+    assert result["master"]["Category"] == "Networking"
+    assert result["master"]["CategoryId"] == 1002
+    assert result["master"]["SubCategory"] == "Network Switch"
+    assert result["master"]["SubCategoryId"] == 5099
+    assert result["SubCategoryGenerated"] == "N"
+
+
+def test_no_category_resolved_returns_no_subcategory(mock_embedding, mock_pinecone, mock_llm):
+    """QA #2: If no Category can be resolved, never return a SubCategory without it."""
+    from asset_master_match.services import match_service as ms
+    from asset_master_match.services.pending_suggestions import (
+        MemoryPendingStore,
+        set_pending_store,
+    )
+
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm({"make_model": "Mercusys", "model": "MS108G", "sub_category": "Network Switch"})
+    set_pending_store(MemoryPendingStore())  # isolate from suggestions saved by other tests
+    ms._wipe_hierarchy_cache.clear()  # isolate from hierarchy cached by other tests
+    try:
+        result = match_one_asset(
+            {"AssetName": "Unrouted Gizmo 2", "AssetClassId": 1667, "GenerationConfig": "Y"},
+            customer_id=1026,
+            request_id="qa-2-no-category",
+        )
+    finally:
+        set_pending_store(None)
+    assert result["master"]["Category"] is None
+    assert result["master"]["CategoryId"] is None
+    assert result["master"]["SubCategory"] is None
+    assert result["master"]["SubCategoryId"] is None
+    assert result["SubCategoryGenerated"] == "N"
+
+
+def test_llm_choice_is_kept_over_an_exact_duplicate_make_model(
+    mock_embedding, mock_pinecone, mock_llm, monkeypatch, sample_candidate
+):
+    """Regression (Honeywell CT50): exact-rescue must not override an explicit LLM pick."""
+    from asset_master_match.services import match_service as ms
+
+    ms._wipe_hierarchy_cache.clear()
+    monkeypatch.setattr("asset_master_match.services.match_service.ENABLE_LLM_REVIEW", True)
+    mock_embedding()
+    base = {**sample_candidate, "makemodel": "Honeywell", "model": "CT50", "modelid": 5540}
+    mock_pinecone(
+        [
+            {**base, "subcategory": "OTHERS", "subcategoryid": 1024, "makemodelid": 28580, "score": 0.80},
+            {**base, "subcategory": "SCANER ACCESSORIES<5000", "subcategoryid": 3276, "makemodelid": 45552, "score": 0.79},
+        ]
+    )
+    # Index 2 = the lower-scored exact duplicate. Exact-rescue must not replace it with index 1.
+    mock_llm({"candidate_index": 2, "make_model_generated": "N", "model_generated": "N"})
+    result = match_one_asset(
+        {"AssetName": "Honeywell CT50", "GenerationConfig": "Y"},
+        customer_id=1063,
+        request_id="llm-keeps-choice",
+    )
+    assert result["MatchFound"] == "Y"
+    assert result["master"]["MakeModelId"] == 45552
+
+
+def test_subcategory_label_without_category_is_rejected(mock_embedding, mock_pinecone, mock_llm):
+    """QA #4-style ambiguity: SubCategory text alone needs Category (or CategoryId)."""
+    from asset_master_match.services.match_service import MSG_CATEGORY_REQUIRED_WITH_SUBCATEGORY
+
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm({"make_model": "Aruba", "model": "AP-515"})
+    result = match_one_asset(
+        {"AssetName": "Aruba AP515", "AssetClassId": 1002, "SubCategory": "SWITCHES", "GenerationConfig": "Y"},
+        customer_id=1063,
+        request_id="sub-no-cat",
+    )
+    assert result["Message"] == MSG_CATEGORY_REQUIRED_WITH_SUBCATEGORY
+    assert result["MatchFound"] == "N"
+    assert result["master"] is None
+
+
+def test_subcategory_label_with_category_or_subcategory_id_is_allowed(
+    mock_embedding, mock_pinecone, mock_llm
+):
+    from asset_master_match.services.match_service import MSG_CATEGORY_REQUIRED_WITH_SUBCATEGORY
+
+    mock_embedding()
+    mock_pinecone([])
+    mock_llm({"make_model": "Aruba", "model": "AP-515"})
+    with_cat = match_one_asset(
+        {"AssetName": "Aruba AP515", "AssetClassId": 1002, "Category": "CP", "SubCategory": "SWITCHES",
+         "GenerationConfig": "Y"},
+        customer_id=1063,
+        request_id="sub-with-cat",
+    )
+    with_id = match_one_asset(
+        {"AssetName": "Aruba AP515", "AssetClassId": 1002, "SubCategory": "SWITCHES", "SubCategoryId": 1042,
+         "GenerationConfig": "Y"},
+        customer_id=1063,
+        request_id="sub-with-id",
+    )
+    assert with_cat.get("Message") != MSG_CATEGORY_REQUIRED_WITH_SUBCATEGORY
+    assert with_id.get("Message") != MSG_CATEGORY_REQUIRED_WITH_SUBCATEGORY
+
+
+def test_canonical_hierarchy_label_uses_master_spelling():
+    """QA #3: caller casing is replaced by the master's spelling for the same id."""
+    from asset_master_match.services.match_service import _canonical_hierarchy_label
+
+    rows = [
+        {"assetclassid": 1240, "assetclass": "VEHICLES"},
+        {"assetclassid": 2024, "assetclass": "Vehicles"},
+        {"assetclassid": 2024, "assetclass": "Vehicles"},
+    ]
+    assert _canonical_hierarchy_label(rows, "assetclassid", "assetclass", 2024, "VEHICLES") == "Vehicles"
+    assert _canonical_hierarchy_label(rows, "assetclassid", "assetclass", 9999, "Office") == "Office"
+    assert _canonical_hierarchy_label(rows, "assetclassid", "assetclass", None, "Office") == "Office"
+
+
+def test_vehicle_case_variants_resolve_same_canonical_category_order():
+    """QA #3: Vehicle vs VEHICLE casing must produce the exact same ordered hierarchy links."""
+    from asset_master_match.services.match_service import _extract_hierarchy_links
+
+    rows_a = [
+        {"assetclassid": 2024, "assetclass": "Vehicles", "categoryid": 3002, "category": "Vehicles."},
+        {"assetclassid": 1240, "assetclass": "VEHICLES", "categoryid": 3001, "category": "VEHICLES"},
+    ]
+    rows_b = list(reversed(rows_a))
+    links_lower = _extract_hierarchy_links(rows_a, preferred_class_text="Vehicles")
+    links_upper = _extract_hierarchy_links(rows_b, preferred_class_text="VEHICLES")
+    assert links_lower == links_upper
+    assert links_lower[0][0] == 1240
+    assert links_lower[1][0] == 2024
+
+
+def test_exact_make_and_model_rescue_matches_compact_and_caller_model(
+    mock_embedding, mock_pinecone, monkeypatch
+):
+    """QA #11: Exact MakeModel + Model rescues compact names (Aruba AP515) and caller Model."""
+    mock_embedding()
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.ENABLE_LLM_REVIEW",
+        True,
+    )
+    row = {
+        "customerid": 1063,
+        "assetclass": "CP",
+        "assetclassid": 1002,
+        "category": "CP",
+        "categoryid": 1015,
+        "subcategory": "SWITCHES<5000",
+        "subcategoryid": 2908,
+        "makemodel": "Aruba",
+        "makemodelid": 44978,
+        "model": "AP-515",
+        "modelid": 4458,
+        "score": 0.72,
+    }
+    mock_pinecone([row])
+    monkeypatch.setattr(
+        "asset_master_match.services.match_service.generate_json",
+        lambda *_a, **_k: {"candidate_index": 0},  # LLM rejects; exact rescue must still hit
+    )
+
+    r1 = match_one_asset(
+        {"AssetName": "Aruba AP515", "AssetClassId": 1002, "GenerationConfig": "Y"},
+        customer_id=1063,
+        request_id="qa-11-aruba-compact",
+    )
+    assert r1["MatchFound"] == "Y"
+    assert r1["master"]["MakeModel"] == "Aruba"
+    assert r1["master"]["MakeModelId"] == 44978
+    assert r1["master"]["Model"] == "AP-515"
+    assert r1["master"]["ModelId"] == 4458
+    assert r1["ModelGenerated"] == "N"
+
+    r2 = match_one_asset(
+        {"AssetName": "Aruba Access Point", "AssetClassId": 1002, "Model": "AP-515", "GenerationConfig": "Y"},
+        customer_id=1063,
+        request_id="qa-11-aruba-caller-model",
+    )
+    assert r2["MatchFound"] == "Y"
+    assert r2["master"]["MakeModel"] == "Aruba"
+    assert r2["master"]["MakeModelId"] == 44978
+    assert r2["master"]["Model"] == "AP-515"
+    assert r2["master"]["ModelId"] == 4458
+    assert r2["ModelGenerated"] == "N"
+
+

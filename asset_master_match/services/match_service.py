@@ -39,12 +39,17 @@ from asset_master_match.prompts.builders import (
     build_make_and_model_prompt,
     build_model_only_prompt,
     build_select_candidate_prompt,
-    build_subcategory_prompt,
     build_wipe_master_prompt,
 )
 from asset_master_match.services.gemini_service import (
     generate_embedding,
+    generate_embeddings,
     generate_json,
+)
+from asset_master_match.services.pending_suggestions import (
+    PendingSuggestion,
+    get_pending_store,
+    make_suggestion_key,
 )
 from asset_master_match.services.pinecone_service import (
     query_masterdata,
@@ -94,8 +99,12 @@ MSG_ASSET_NAME_REQUIRED = "AssetName is required"
 MSG_ASSET_NAME_TOO_LONG = "AssetName exceeds maximum length"
 MSG_ASSET_CLASS_ID_REQUIRED = "AssetClassId is required"
 MSG_ASSET_CLASS_ID_INVALID = "AssetClassId must be a whole number"
+MSG_CATEGORY_REQUIRED_WITH_SUBCATEGORY = (
+    "Category (or CategoryId) is required when SubCategory is sent"
+)
 MSG_GENERATION_CONFIG_REQUIRED = "GenerationConfig is required (Y or N)"
 MSG_GENERATION_CONFIG_INVALID = "GenerationConfig must be Y or N"
+MSG_NEW_MASTER_FLAG_INVALID = "NewMasterCreationAllowed must be Y or N"
 MSG_GENERATION_DISABLED = "GenerationConfig is N; generation skipped"
 MSG_NO_CANDIDATES = "No master data candidates found"
 MSG_NO_ACCEPTABLE_MATCH = "No acceptable master match"
@@ -404,27 +413,166 @@ def _require_asset_class_id(asset: dict[str, Any]) -> tuple[int | None, str | No
     return parsed, None
 
 
-def _parse_generation_config(asset: dict[str, Any]) -> tuple[str | None, str | None]:
-    """Return (GenerationConfig Y|N, error_message).
+def _require_category_for_subcategory(asset: dict[str, Any]) -> str | None:
+    """SubCategory text alone is ambiguous when several categories share that name.
 
-    Missing/blank defaults to ``Y`` so existing Excel/API clients keep generating.
-    Explicit ``N`` disables generation. Invalid non-empty values error.
+    A SubCategory label needs Category or CategoryId. SubCategoryId alone is allowed
+    because the ID already identifies the row.
     """
-    raw = asset.get("GenerationConfig")
+    if _usable_caller_label(_asset_field(asset, "SubCategory")) is None:
+        return None
+    if to_int_or_none(_asset_field(asset, "SubCategoryId")) is not None:
+        return None
+    if _usable_caller_label(_asset_field(asset, "Category")) is not None:
+        return None
+    if to_int_or_none(_asset_field(asset, "CategoryId")) is not None:
+        return None
+    return MSG_CATEGORY_REQUIRED_WITH_SUBCATEGORY
+
+
+def _flag_token(raw: Any) -> str | None:
+    """Canonical Y or N, or None when the value is blank or not a flag."""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
-        # Accept common alias spellings from Excel / integrators.
-        for key, value in asset.items():
-            if _compact_key(key) == "generationconfig":
-                raw = value
-                break
-    if raw is None or (isinstance(raw, str) and not str(raw).strip()):
-        return "Y", None
+        return None
     token = str(raw).strip().upper()
     if token in {"Y", "YES", "TRUE", "1"}:
-        return "Y", None
+        return "Y"
     if token in {"N", "NO", "FALSE", "0"}:
-        return "N", None
-    return None, MSG_GENERATION_CONFIG_INVALID
+        return "N"
+    return ""
+
+
+def _raw_named_field(source: dict[str, Any], compact_name: str) -> Any:
+    for key, value in source.items():
+        if _compact_key(key) == compact_name:
+            return value
+    return None
+
+
+def _parse_generation_config(asset: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return (Y|N, error_message).
+
+    ``NewMasterCreationAllowed`` is the batch flag. ``GenerationConfig`` remains
+    the per-asset name. A present asset flag wins over the batch flag. Missing
+    or blank stays ``Y``. ``N`` searches master and does not generate.
+    """
+    new_raw = _raw_named_field(asset, "newmastercreationallowed")
+    new_flag = _flag_token(new_raw)
+    if new_flag == "":
+        return None, MSG_NEW_MASTER_FLAG_INVALID
+    if new_flag is not None:
+        return new_flag, None
+    old_flag = _flag_token(_raw_named_field(asset, "generationconfig"))
+    if old_flag == "":
+        return None, MSG_GENERATION_CONFIG_INVALID
+    if old_flag is not None:
+        return old_flag, None
+    return "Y", None
+
+
+def _asset_has_creation_flag(asset: dict[str, Any]) -> bool:
+    return (
+        _flag_token(_raw_named_field(asset, "newmastercreationallowed")) is not None
+        or _flag_token(_raw_named_field(asset, "generationconfig")) is not None
+    )
+
+
+def _apply_group_creation_flag(
+    asset: dict[str, Any],
+    group: dict[str, Any],
+) -> tuple[dict[str, Any], str | None]:
+    """Copy the batch flag onto an asset that did not set its own.
+
+    Returns (asset, error_message). An invalid batch flag fails the request.
+    """
+    raw = _raw_named_field(group, "newmastercreationallowed")
+    if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+        return asset, None
+    if _flag_token(raw) == "":
+        return asset, MSG_NEW_MASTER_FLAG_INVALID
+    if _asset_has_creation_flag(asset):
+        return asset, None
+    stamped = dict(asset)
+    stamped["NewMasterCreationAllowed"] = raw
+    return stamped, None
+
+
+def _asset_field(asset: dict[str, Any], primary: str, *aliases: str) -> Any:
+    """Read a caller field by its canonical name, then compact aliases."""
+    if primary in asset:
+        return asset[primary]
+    wanted = frozenset(_compact_key(name) for name in (primary, *aliases))
+    for key, value in asset.items():
+        if _compact_key(key) in wanted:
+            return value
+    return None
+
+
+def _usable_caller_label(value: Any) -> str | None:
+    """Non-blank caller text. Placeholders such as NA do not count as filled."""
+    text = safe_str(value)
+    if not text or _is_placeholder_make_model(text):
+        return None
+    return text
+
+
+def _caller_supplied_master(asset: dict[str, Any]) -> dict[str, Any] | None:
+    """Master built only from caller fields, when class, category, subcategory, and make are filled.
+
+    Model is included when the caller sent one. A missing piece returns None so the
+    row still goes through search.
+    """
+    asset_class = _usable_caller_label(_asset_field(asset, "AssetClass"))
+    asset_class_id = to_int_or_none(_asset_field(asset, "AssetClassId"))
+    category = _usable_caller_label(_asset_field(asset, "Category"))
+    category_id = to_int_or_none(_asset_field(asset, "CategoryId"))
+    sub_category = _usable_caller_label(_asset_field(asset, "SubCategory"))
+    sub_category_id = to_int_or_none(_asset_field(asset, "SubCategoryId"))
+    make_model = _usable_caller_label(
+        _asset_field(asset, "MakeModel")
+    ) or _usable_caller_label(_asset_field(asset, "Make"))
+    if (
+        asset_class is None
+        or asset_class_id is None
+        or category is None
+        or category_id is None
+        or sub_category is None
+        or sub_category_id is None
+        or make_model is None
+    ):
+        return None
+    model = _usable_caller_label(_asset_field(asset, "Model"))
+    generation_config, _ = _parse_generation_config(asset)
+    if model is None and generation_config != "N":
+        return None
+    return {
+        "AssetClass": asset_class,
+        "AssetClassId": asset_class_id,
+        "Category": category,
+        "CategoryId": category_id,
+        "SubCategory": sub_category,
+        "SubCategoryId": sub_category_id,
+        "MakeModel": make_model,
+        "MakeModelId": to_int_or_none(_asset_field(asset, "MakeModelId")),
+        "Model": model,
+        "ModelId": to_int_or_none(_asset_field(asset, "ModelId")) if model else None,
+    }
+
+
+def _caller_supplied_result(
+    echoed: dict[str, Any],
+    master: dict[str, Any],
+) -> dict[str, Any]:
+    """Caller already filled the master. Same catalog-hit shape, nothing generated."""
+    return {
+        **echoed,
+        "master": master,
+        "MatchFound": "Y",
+        "MakeModelGenerated": "N",
+        "ModelGenerated": "N",
+        "SubCategoryGenerated": "N",
+        "Message": None,
+    }
 
 
 def _generation_blocked_result(echoed: dict[str, Any]) -> dict[str, Any]:
@@ -460,11 +608,24 @@ def _extract_hierarchy_links(
         return []
     pref = (preferred_class_text or "").strip()
 
-    # Prefer rows whose AssetClass spelling matches caller's exact casing first.
-    ordered_rows = sorted(
-        scoped_candidates,
-        key=lambda r: 0 if (pref and safe_str(r.get("assetclass")) == pref) else 1,
-    )
+    # Deterministic ordering across case variants and Pinecone score order:
+    # canonical (AssetClassId, CategoryId, casefolded labels) first, exact-case tie-break last.
+    def _link_sort_key(row: dict[str, Any]) -> tuple[int, int, str, str, int, str, str]:
+        ac_id = to_int_or_none(row.get("assetclassid"))
+        cat_id = to_int_or_none(row.get("categoryid"))
+        ac_name = safe_str(row.get("assetclass")) or ""
+        cat_name = safe_str(row.get("category") or row.get("categoryname")) or ""
+        return (
+            ac_id if ac_id is not None else 10**12,
+            cat_id if cat_id is not None else 10**12,
+            ac_name.casefold(),
+            cat_name.casefold(),
+            0 if (pref and ac_name == pref) else 1,
+            ac_name,
+            cat_name,
+        )
+
+    ordered_rows = sorted(scoped_candidates, key=_link_sort_key)
     seen: set[tuple[int | None, str, int | None, str]] = set()
     out: list[_HierarchyLink] = []
     for row in ordered_rows:
@@ -612,6 +773,8 @@ def _discover_scoped_hierarchy_rows(
             safe_str(r.get("assetclass")),
             to_int_or_none(r.get("categoryid")),
             safe_str(r.get("category") or r.get("categoryname")),
+            to_int_or_none(r.get("subcategoryid")),
+            normalize_hierarchy_label(r.get("subcategory")),
         )
         if sig in seen:
             continue
@@ -621,6 +784,75 @@ def _discover_scoped_hierarchy_rows(
     with _wipe_hierarchy_cache_lock:
         _wipe_hierarchy_cache[cache_key] = (now, deduped)
     return deduped
+
+
+def _search_exact_catalog_make(
+    probe_embedding: list[float],
+    *,
+    echoed: dict[str, Any],
+    asset_name: str,
+    request_id: str,
+) -> dict[str, Any] | None:
+    """Look through the caller's class and category for a MakeModel that is the asset name.
+
+    The first search only keeps a handful of nearest rows. A short name such as DELL can
+    sit further down that list, so this pass reads a wider slice of the same scope.
+    """
+    customer_id = to_int_or_none(echoed.get("CustomerId"))
+    if customer_id is None:
+        return None
+    sub_category_id = to_int_or_none(echoed.get("SubCategoryId"))
+    sub_category = safe_str(echoed.get("SubCategory"))
+    try:
+        rows = _scoped_query_masterdata(
+            probe_embedding,
+            customer_id=customer_id,
+            asset_class_id=to_int_or_none(echoed.get("AssetClassId")),
+            asset_class=safe_str(echoed.get("AssetClass")),
+            category_id=to_int_or_none(echoed.get("CategoryId")),
+            category=safe_str(echoed.get("Category")),
+            sub_category_id=sub_category_id,
+            sub_category=sub_category,
+            top_k=500,
+            request_id=request_id,
+        )
+    except Exception as exc:
+        _log_stage_failure(request_id, "exact-make", exc)
+        return None
+    return _pick_exact_catalog_make(
+        rows,
+        asset_name,
+        sub_category_id=sub_category_id,
+        sub_category=sub_category,
+        caller_model=safe_str(echoed.get("Model")),
+    )
+
+
+def _caller_locked_subcategory(
+    echoed: dict[str, Any],
+    offered: list[tuple[str, int | None]] | None = None,
+) -> tuple[str | None, int | None] | None:
+    """Subcategory the caller already filled. None when both the label and the id are blank.
+
+    A new master keeps this pair. The model does not replace it, and a saved suggestion
+    does not replace it. A label that is exactly one offered catalog label uses that
+    stored spelling and id when the caller did not send a different id.
+    """
+    label = _usable_caller_label(echoed.get("SubCategory"))
+    sub_id = to_int_or_none(echoed.get("SubCategoryId"))
+    if label is None and sub_id is None:
+        return None
+    catalog = list(offered or [])
+    if label is not None:
+        named = _subcategory_named_by_model(label, catalog)
+        if named is not None and (sub_id is None or named[1] == sub_id):
+            stored_label, stored_id = named
+            return stored_label, sub_id if sub_id is not None else stored_id
+    if label is None:
+        for stored_label, stored_id in catalog:
+            if stored_id == sub_id and stored_label:
+                return stored_label, sub_id
+    return label, sub_id
 
 
 def _generated_without_master(
@@ -634,8 +866,38 @@ def _generated_without_master(
     scoped_candidates: list[dict[str, Any]] | None = None,
     probe_embedding: list[float] | None = None,
     allow_generation: bool = True,
+    debug: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """No master row fit. Generate MakeModel + Model + FAR attributes under caller hierarchy."""
+    """No master row fit. Generate MakeModel and Model under the caller hierarchy.
+
+    Class and category stay with the caller. A subcategory they already sent stays too,
+    with its id, and is not treated as generated.
+    """
+    # An exact stored make is a catalog hit even when review said none of the nearest rows fit.
+    sub_category_id = to_int_or_none(echoed.get("SubCategoryId"))
+    sub_category = safe_str(echoed.get("SubCategory"))
+    exact = _pick_exact_catalog_make(
+        list(scoped_candidates or []),
+        asset_name,
+        sub_category_id=sub_category_id,
+        sub_category=sub_category,
+        caller_model=safe_str(echoed.get("Model")),
+    )
+    if (
+        exact is None
+        and probe_embedding
+        and not _deadline_hit(deadline)
+    ):
+        exact = _search_exact_catalog_make(
+            probe_embedding,
+            echoed=echoed,
+            asset_name=asset_name,
+            request_id=request_id,
+        )
+    if exact is not None:
+        if debug is not None:
+            debug["decision_path"] = "exact_make"
+        return _exact_catalog_match_result(echoed, exact)
     if not allow_generation:
         return _generation_blocked_result(echoed)
     if _deadline_hit(deadline):
@@ -704,40 +966,158 @@ def _generated_without_master(
         [(lnk[2], lnk[3] or "") for lnk in multi_mapped_links] if multi_mapped_links else None
     )
 
-    wipe_data: dict[str, Any] = {}
-    try:
-        wipe_data = _generate_wipe_master_details(
-            asset_name,
-            asset_description,
-            prompt_context,
-            request_id,
-            mapped_categories=mapped_cat_pairs,
-        )
-    except Exception as exc:
-        _log_stage_failure(request_id, "select", exc)
-
-    if multi_mapped_links and resolved_cat is None and resolved_cat_id is None:
-        picked_idx = to_int_or_none(wipe_data.get("mapped_category_index"))
-        if picked_idx is None or picked_idx < 1 or picked_idx > len(multi_mapped_links):
-            picked_idx = 1
-        picked_ac_id, picked_ac_name, picked_cat_id, picked_cat_name = multi_mapped_links[
-            picked_idx - 1
-        ]
-        if resolved_class_id is None and picked_ac_id is not None:
-            resolved_class_id = picked_ac_id
-        if resolved_class is None and picked_ac_name:
-            resolved_class = picked_ac_name
-        resolved_cat_id = picked_cat_id
-        resolved_cat = picked_cat_name or None
-
-    proposed_make, proposed_model, model_generated = _normalize_generated_make_and_model(
-        wipe_data.get("make_model"),
-        wipe_data.get("model"),
+    offer_category_id = resolved_cat_id if resolved_cat_id is not None else caller_cat_id
+    offer_category = resolved_cat or caller_cat
+    offered = _offered_subcategories(
+        combined_scoped,
         asset_name,
+        asset_description,
+        category_id=offer_category_id,
+        category=offer_category,
     )
 
+    def _produce_suggestion() -> PendingSuggestion:
+        nonlocal resolved_class, resolved_class_id, resolved_cat, resolved_cat_id
+        wipe_data: dict[str, Any] = {}
+        try:
+            wipe_data = _generate_wipe_master_details(
+                asset_name,
+                asset_description,
+                prompt_context,
+                request_id,
+                mapped_categories=mapped_cat_pairs,
+                existing_subcategories=[
+                    label for label, _sub_id in offered[:_MAX_OFFERED_SUBCATEGORIES]
+                ],
+            )
+        except Exception as exc:
+            _log_stage_failure(request_id, "select", exc)
+
+        scoped_for_sub = combined_scoped
+        offered_for_cat = offered
+        if multi_mapped_links and resolved_cat is None and resolved_cat_id is None:
+            picked_idx = to_int_or_none(wipe_data.get("mapped_category_index"))
+            if picked_idx is None or picked_idx < 1 or picked_idx > len(multi_mapped_links):
+                picked_idx = 1
+            picked_ac_id, picked_ac_name, picked_cat_id, picked_cat_name = multi_mapped_links[
+                picked_idx - 1
+            ]
+            if resolved_class_id is None and picked_ac_id is not None:
+                resolved_class_id = picked_ac_id
+            if resolved_class is None and picked_ac_name:
+                resolved_class = picked_ac_name
+            resolved_cat_id = picked_cat_id
+            resolved_cat = picked_cat_name or None
+            if (
+                probe_embedding
+                and customer_id is not None
+                and (resolved_cat_id is not None or resolved_cat)
+                and not _deadline_hit(deadline)
+            ):
+                try:
+                    cat_rows = _discover_scoped_hierarchy_rows(
+                        probe_embedding,
+                        customer_id=customer_id,
+                        asset_class_id=resolved_class_id if resolved_class_id is not None else caller_class_id,
+                        asset_class=resolved_class or caller_class,
+                        category_id=resolved_cat_id,
+                        category=resolved_cat,
+                        request_id=request_id,
+                    )
+                    if cat_rows:
+                        scoped_for_sub = list(combined_scoped) + list(cat_rows)
+                except Exception as exc:
+                    _log_stage_failure(request_id, "hierarchy-discover-cat", exc)
+            offered_for_cat = _offered_subcategories(
+                scoped_for_sub,
+                asset_name,
+                asset_description,
+                category_id=resolved_cat_id,
+                category=resolved_cat,
+            )
+
+        produced_make, produced_model, produced_model_flag = _normalize_generated_make_and_model(
+            wipe_data.get("make_model"),
+            wipe_data.get("model"),
+            asset_name,
+        )
+        named = _subcategory_named_by_model(wipe_data.get("sub_category"), offered_for_cat)
+        if named is not None:
+            produced_sub, produced_sub_id = named
+            produced_sub_flag = "N"
+        else:
+            produced_sub, produced_sub_id = _best_existing_subcategory(
+                scoped_for_sub,
+                asset_name,
+                asset_description,
+                category_id=resolved_cat_id if resolved_cat_id is not None else offer_category_id,
+                category=resolved_cat or offer_category,
+            )
+            produced_sub_flag = "N"
+        if (
+            produced_sub is None
+            and ENABLE_SUBCATEGORY_GENERATION
+            and not _deadline_hit(deadline)
+        ):
+            produced_sub = sanitize_prompt_field(
+                wipe_data.get("sub_category"),
+                MAX_PROMPT_FIELD_LENGTH,
+            )
+            if produced_sub:
+                produced_sub_flag = "Y"
+            else:
+                produced_sub = None
+                produced_sub_id = None
+        locked = _caller_locked_subcategory(echoed, offered_for_cat)
+        if locked is not None:
+            produced_sub, produced_sub_id = locked
+            produced_sub_flag = "N"
+        return PendingSuggestion(
+            make_model=produced_make,
+            model=produced_model,
+            model_generated=produced_model_flag,
+            sub_category=produced_sub,
+            sub_generated=produced_sub_flag,
+            category=resolved_cat,
+            category_id=resolved_cat_id,
+            sub_category_id=produced_sub_id if produced_sub_flag == "N" else None,
+        )
+
+    # Same customer + class + category + product reuses the first wording,
+    # including the other rows in this batch of 50.
+    suggestion_key = make_suggestion_key(
+        customer_id=customer_id,
+        asset_class_id=resolved_class_id if resolved_class_id is not None else caller_class_id,
+        category_id=resolved_cat_id if resolved_cat_id is not None else caller_cat_id,
+        category=resolved_cat or caller_cat,
+        asset_name=asset_name,
+    )
+    if suggestion_key is None:
+        saved = _produce_suggestion()
+    else:
+        saved = get_pending_store().get_or_create(suggestion_key, _produce_suggestion)
+    if resolved_cat is None and saved.category:
+        resolved_cat = saved.category
+        resolved_cat_id = saved.category_id
+    proposed_make = saved.make_model
+    proposed_model = saved.model
+    model_generated = saved.model_generated
+    locked = _caller_locked_subcategory(echoed, offered)
+    if locked is not None:
+        sub_category, sub_category_id = locked
+        sub_generated = "N"
+    else:
+        sub_category = saved.sub_category
+        sub_generated = saved.sub_generated
+        sub_category_id = saved.sub_category_id if sub_generated == "N" else None
+        if resolved_cat is None and resolved_cat_id is None:
+            # No Category resolved: never return a SubCategory without its Category.
+            sub_category = None
+            sub_generated = "N"
+            sub_category_id = None
+
     audit_indicator, tracking_method, audit_method = resolve_asset_tracking(
-        wipe_data,
+        {},
         asset_name=asset_name,
         asset_description=asset_description,
         asset_class=resolved_class or caller_class,
@@ -745,27 +1125,9 @@ def _generated_without_master(
         uom=extract_uom_from_asset(echoed),
     )
     split_flag = resolve_split_flag(
-        wipe_data.get("split"),
+        None,
         uom=extract_uom_from_asset(echoed),
     )
-
-    sub_category = None
-    sub_generated = "N"
-    if ENABLE_SUBCATEGORY_GENERATION and not _deadline_hit(deadline):
-        try:
-            sub_category = _generate_subcategory_text(
-                asset_name,
-                asset_description,
-                request_id,
-                asset_class=resolved_class or "",
-                category=resolved_cat or "",
-            )
-        except Exception as exc:
-            _log_stage_failure(request_id, "subcategory", exc)
-        if sub_category:
-            sub_generated = "Y"
-        else:
-            sub_category = None
 
     return {
         **echoed,
@@ -775,7 +1137,7 @@ def _generated_without_master(
             "Category": resolved_cat,
             "CategoryId": resolved_cat_id,
             "SubCategory": sub_category,
-            "SubCategoryId": None,
+            "SubCategoryId": sub_category_id,
             "MakeModel": proposed_make,
             "MakeModelId": None,
             "Model": proposed_model,
@@ -911,6 +1273,127 @@ def _is_placeholder_make_model(value: Any) -> bool:
     return compact in _PLACEHOLDER_MAKE_MODELS
 
 
+def _row_respects_caller_subcategory(
+    row: dict[str, Any],
+    *,
+    sub_category_id: int | None,
+    sub_category: str | None,
+) -> bool:
+    """A caller subcategory lock keeps an exact make in a different subcategory from winning."""
+    if sub_category_id is not None:
+        return to_int_or_none(row.get("subcategoryid")) == sub_category_id
+    if sub_category:
+        label = safe_str(row.get("subcategory"))
+        return bool(label) and hierarchy_labels_match(label, sub_category)
+    return True
+
+
+def _candidate_exact_make_and_model_match(
+    row: dict[str, Any],
+    asset_name: str,
+    *,
+    caller_model: str | None = None,
+) -> bool:
+    """True when catalog MakeModel + Model match AssetName (compact) or AssetName + caller Model."""
+    mm = safe_str(row.get("makemodel"))
+    md = safe_str(row.get("model"))
+    if not mm or not md or _is_placeholder_make_model(mm) or _is_placeholder_make_model(md):
+        return False
+    mm_tokens = _model_tokens(mm)
+    md_tokens = _model_tokens(md)
+    if not mm_tokens or not md_tokens:
+        return False
+    compact_mm = "".join(mm_tokens)
+    compact_md = "".join(md_tokens)
+    compact_name = "".join(_model_tokens(asset_name))
+    if compact_name and compact_name == compact_mm + compact_md:
+        return True
+    if caller_model:
+        compact_caller_md = "".join(_model_tokens(caller_model))
+        name_tokens = set(_model_tokens(asset_name))
+        if (
+            compact_caller_md
+            and compact_caller_md == compact_md
+            and all(tok in name_tokens for tok in mm_tokens)
+        ):
+            return True
+    return False
+
+
+def _canonical_hierarchy_label(
+    rows: list[dict[str, Any]],
+    id_key: str,
+    label_key: str,
+    wanted_id: int | None,
+    fallback: str | None,
+) -> str | None:
+    """Master's most common spelling for ``wanted_id``, only when the caller sent a label.
+
+    An ID-only caller keeps the old behavior (no hierarchy text is added).
+    """
+    if wanted_id is None or not safe_str(fallback):
+        return fallback
+    counts: dict[str, int] = {}
+    for row in rows:
+        if to_int_or_none(row.get(id_key)) != wanted_id:
+            continue
+        label = safe_str(row.get(label_key))
+        if label:
+            counts[label] = counts.get(label, 0) + 1
+    if not counts:
+        return fallback
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+
+def _pick_exact_catalog_make(
+    rows: list[dict[str, Any]],
+    asset_name: str,
+    *,
+    sub_category_id: int | None = None,
+    sub_category: str | None = None,
+    caller_model: str | None = None,
+) -> dict[str, Any] | None:
+    """Catalog row whose MakeModel (or MakeModel+Model) matches the caller's input.
+
+    Several exact rows: highest score, then lowest MakeModelId. A different subcategory
+    than the one the caller sent is not a match.
+    """
+    in_scope = [
+        row
+        for row in rows
+        if _row_respects_caller_subcategory(
+            row,
+            sub_category_id=sub_category_id,
+            sub_category=sub_category,
+        )
+    ]
+    exact_both = [
+        row
+        for row in in_scope
+        if _candidate_exact_make_and_model_match(row, asset_name, caller_model=caller_model)
+    ]
+    if exact_both:
+        return _stable_master(exact_both)
+    matches = [row for row in in_scope if _candidate_exact_make_model_match(row, asset_name)]
+    if not matches:
+        return None
+    return _stable_master(matches)
+
+
+def _exact_catalog_match_result(echoed: dict[str, Any], chosen: dict[str, Any]) -> dict[str, Any]:
+    """Return the stored catalog row. Do not invent a make, model, or subcategory."""
+    stored = safe_str(chosen.get("makemodel")) or ""
+    return {
+        **echoed,
+        "master": _master_from_candidate(chosen, make_model=stored, make_model_generated="N"),
+        "MatchFound": "Y",
+        "MakeModelGenerated": "N",
+        "ModelGenerated": "N",
+        "SubCategoryGenerated": "N",
+        "Message": None,
+    }
+
+
 def _stable_master(candidates: list[dict[str, Any]]) -> dict[str, Any]:
     """Highest Pinecone score, then lowest MakeModelId. Same input, same row."""
 
@@ -941,13 +1424,31 @@ def _stored_model_matches_input(
     stored_model: str,
     asset_name: str,
     asset_description: str = "",
+    *,
+    make_model: str = "",
+    sub_category: str = "",
+    caller_model: str = "",
 ) -> bool:
-    """True when non-empty catalog Model tokens all appear in AssetName/AssetDescription."""
+    """True when catalog Model matches AssetName/Description/caller Model without contradiction."""
     m_tokens = _model_tokens(stored_model)
     if not m_tokens:
         return False
-    haystack = set(_model_tokens(f"{asset_name} {asset_description}"))
-    return all(tok in haystack for tok in m_tokens)
+    combined_input = f"{asset_name} {asset_description} {caller_model}".strip()
+    haystack = set(_model_tokens(combined_input))
+    if all(tok in haystack for tok in m_tokens):
+        return True
+    compact_model = "".join(m_tokens)
+    compact_haystack = "".join(_model_tokens(combined_input))
+    if len(compact_model) >= 2 and compact_model in compact_haystack:
+        return True
+    # Allow partial/family model match (e.g. "Dell Latitude" -> "Latitude 5440",
+    # "HP M404dn Printer" -> "LaserJet Pro M404dn") when input has no conflicting tokens.
+    ignore_tokens = set(_model_tokens(make_model)) | set(_model_tokens(sub_category))
+    input_model_tokens = [tok for tok in _model_tokens(f"{asset_name} {caller_model}") if tok not in ignore_tokens]
+    m_token_set = set(m_tokens)
+    if input_model_tokens and all(tok in m_token_set for tok in input_model_tokens):
+        return True
+    return False
 
 
 def _has_distinct_model_code_hint(asset_name: str, existing_make_model: str) -> bool:
@@ -1124,6 +1625,138 @@ def _candidate_shares_subcat_token(
     return any(tok in haystack for tok in sub_tokens)
 
 
+_CLEAR_WINNER_GAP = 0.08
+
+
+def _row_text_agrees(row: dict[str, Any], asset_name: str, asset_description: str) -> bool:
+    """True when the catalog row's own words show up in the asset name."""
+    if _candidate_exact_make_model_match(row, asset_name):
+        return True
+    if _candidate_shares_make_token(row, asset_name, asset_description):
+        return True
+    return _candidate_shares_subcat_token(row, asset_name, asset_description)
+
+
+def _clear_winner(
+    eligible: list[dict[str, Any]],
+    asset_name: str,
+    asset_description: str,
+) -> dict[str, Any] | None:
+    """Skip the review call when the leading row agrees with the name and no other row fits better.
+
+    A high vector score with a different product in the name still goes to the model.
+    Two close scores still go to the model.
+    """
+    if not eligible or not asset_name:
+        return None
+    ranked = sorted(eligible, key=lambda row: (_score(row) or -1.0), reverse=True)
+    top = ranked[0]
+    if not _row_text_agrees(top, asset_name, asset_description):
+        return None
+    top_fit = _fit(asset_name, _row_match_text(top))
+    for row in ranked[1:]:
+        other_fit = _fit(asset_name, _row_match_text(row))
+        if other_fit[0] >= 1 and other_fit > top_fit:
+            return None
+    if len(ranked) == 1:
+        return top
+    top_score = _score(top) or 0.0
+    second_score = _score(ranked[1]) or 0.0
+    if top_score - second_score >= _CLEAR_WINNER_GAP:
+        return top
+    return None
+
+
+def _best_existing_subcategory(
+    rows: list[dict[str, Any]],
+    asset_name: str,
+    asset_description: str,
+    *,
+    category_id: int | None,
+    category: str | None,
+) -> tuple[str | None, int | None]:
+    """Use a subcategory already stored under this class when its name is in the asset."""
+    best_rank: tuple[int, int, int] | None = None
+    best_label: str | None = None
+    best_id: int | None = None
+    for row in rows:
+        label = safe_str(row.get("subcategory"))
+        if not label or _is_placeholder_make_model(label):
+            continue
+        row_cat_id = to_int_or_none(row.get("categoryid"))
+        if category_id is not None and row_cat_id is not None and row_cat_id != category_id:
+            continue
+        if category and category_id is None:
+            row_cat = safe_str(row.get("category"))
+            if row_cat and not hierarchy_labels_match(row_cat, category):
+                continue
+        if not _candidate_shares_subcat_token(row, asset_name, asset_description):
+            continue
+        tokens = [
+            singularize_hierarchy_token(token)
+            for token in _meaningful_make_or_type_tokens(label)
+        ]
+        sub_id = to_int_or_none(row.get("subcategoryid"))
+        rank = (len(tokens), len(normalize_hierarchy_label(label)), -(sub_id if sub_id is not None else 10**12))
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_label = label
+            best_id = sub_id
+    return best_label, best_id
+
+
+_MAX_OFFERED_SUBCATEGORIES = 40
+
+
+def _offered_subcategories(
+    rows: list[dict[str, Any]],
+    asset_name: str,
+    asset_description: str,
+    *,
+    category_id: int | None,
+    category: str | None,
+) -> list[tuple[str, int | None]]:
+    """Distinct in-scope subcategory labels. Token overlap with the asset is listed first."""
+    found: dict[str, tuple[str, int | None, int]] = {}
+    for row in rows:
+        label = safe_str(row.get("subcategory"))
+        if not label or _is_placeholder_make_model(label):
+            continue
+        row_cat_id = to_int_or_none(row.get("categoryid"))
+        if category_id is not None and row_cat_id is not None and row_cat_id != category_id:
+            continue
+        if category and category_id is None:
+            row_cat = safe_str(row.get("category"))
+            if row_cat and not hierarchy_labels_match(row_cat, category):
+                continue
+        key = normalize_hierarchy_label(label)
+        if not key or key in found:
+            continue
+        shares = (
+            1 if _candidate_shares_subcat_token(row, asset_name, asset_description) else 0
+        )
+        found[key] = (label, to_int_or_none(row.get("subcategoryid")), shares)
+    ranked = sorted(
+        found.values(),
+        key=lambda item: (-item[2], -len(normalize_hierarchy_label(item[0])), item[1] or 10**12),
+    )
+    return [(label, sub_id) for label, sub_id, _shares in ranked]
+
+
+def _subcategory_named_by_model(
+    raw_label: Any,
+    offered: list[tuple[str, int | None]],
+) -> tuple[str, int | None] | None:
+    """Return the stored label when the model copied one of the offered names."""
+    target = normalize_hierarchy_label(sanitize_prompt_field(raw_label, MAX_PROMPT_FIELD_LENGTH))
+    if not target:
+        return None
+    for label, sub_id in offered:
+        if normalize_hierarchy_label(label) == target:
+            return label, sub_id
+    return None
+
+
 def _generate_wipe_master_details(
     asset_name: str,
     asset_description: str,
@@ -1131,35 +1764,18 @@ def _generate_wipe_master_details(
     request_id: str,
     *,
     mapped_categories: list[tuple[int | None, str]] | None = None,
+    existing_subcategories: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Wipe-path only: MakeModel + Model + AuditIndicator + TrackingMethod + AuditMethod + Split."""
+    """Wipe-path only: MakeModel, Model, and SubCategory in one call."""
     prompt = build_wipe_master_prompt(
         asset_name,
         asset_description,
         asset=asset,
         mapped_categories=mapped_categories,
+        existing_subcategories=existing_subcategories,
     )
     data = generate_json(prompt, request_id=request_id)
     return data if isinstance(data, dict) else {}
-
-
-def _generate_subcategory_text(
-    asset_name: str,
-    asset_description: str,
-    request_id: str,
-    *,
-    asset_class: str = "",
-    category: str = "",
-) -> str:
-    """Wipe-path only: short generic SubCategory text strictly under AssetClass/Category."""
-    prompt = build_subcategory_prompt(
-        asset_name,
-        asset_description,
-        asset_class=asset_class,
-        category=category,
-    )
-    data = generate_json(prompt, request_id=request_id)
-    return sanitize_prompt_field(data.get("sub_category"), MAX_PROMPT_FIELD_LENGTH)
 
 
 def _candidates_above_threshold(
@@ -1234,7 +1850,14 @@ def _complete_match_from_candidate(
         )
         stored_model_missing = _is_placeholder_make_model(stored_model_raw)
         stored_model_mismatched = (not stored_model_missing) and (
-            not _stored_model_matches_input(stored_model_raw or "", asset_name, asset_description)
+            not _stored_model_matches_input(
+                stored_model_raw or "",
+                asset_name,
+                asset_description,
+                make_model=stored,
+                sub_category=safe_str(chosen.get("subcategory")) or "",
+                caller_model=safe_str(echoed.get("Model")) or "",
+            )
         )
         need_generate_model = (
             force_generate_model
@@ -1443,8 +2066,13 @@ def _llm_review_match(
     *,
     probe_embedding: list[float] | None = None,
     allow_generation: bool = True,
+    exact_fallback: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """LLM picks among above-threshold candidates; falls back to top-score on failure."""
+    """LLM picks among above-threshold candidates; falls back to top-score on failure.
+
+    ``exact_fallback`` is an exact MakeModel(+Model) row. It is used only when the LLM
+    rejects or fails, so an explicit LLM choice is never overridden by it.
+    """
     eligible = _candidates_above_threshold(
         candidates,
         asset_name,
@@ -1466,6 +2094,7 @@ def _llm_review_match(
             scoped_candidates=candidates,
             probe_embedding=probe_embedding,
             allow_generation=allow_generation,
+            debug=debug,
         )
 
     llm: dict[str, Any] | None = None
@@ -1485,6 +2114,8 @@ def _llm_review_match(
         if debug is not None:
             debug["llm_fallback"] = "top_score"
             debug["decision_path"] = "llm_review→fallback_top_score"
+        if exact_fallback is not None:
+            return _exact_catalog_match_result(echoed, exact_fallback)
         strict_eligible = _candidates_above_threshold(
             candidates,
             asset_name,
@@ -1502,6 +2133,7 @@ def _llm_review_match(
                 scoped_candidates=candidates,
                 probe_embedding=probe_embedding,
                 allow_generation=allow_generation,
+                debug=debug,
             )
         return _complete_match_from_candidate(
             echoed,
@@ -1523,6 +2155,10 @@ def _llm_review_match(
 
     index = to_int_or_none((llm or {}).get("candidate_index"))
     if index == 0:
+        if exact_fallback is not None:
+            if debug is not None:
+                debug["decision_path"] = "llm_review→index_0_exact_make"
+            return _exact_catalog_match_result(echoed, exact_fallback)
         if debug is not None:
             debug["decision_path"] = "llm_review→index_0_wipe"
         return _generated_without_master(
@@ -1535,6 +2171,7 @@ def _llm_review_match(
             scoped_candidates=candidates,
             probe_embedding=probe_embedding,
             allow_generation=allow_generation,
+            debug=debug,
         )
     if index is None or index < 1 or index > len(eligible):
         logging.warning(
@@ -1545,6 +2182,8 @@ def _llm_review_match(
         if debug is not None:
             debug["llm_fallback"] = "top_score_invalid_index"
             debug["decision_path"] = "llm_review→fallback_invalid_index"
+        if exact_fallback is not None:
+            return _exact_catalog_match_result(echoed, exact_fallback)
         strict_eligible = _candidates_above_threshold(
             candidates,
             asset_name,
@@ -1562,6 +2201,7 @@ def _llm_review_match(
                 scoped_candidates=candidates,
                 probe_embedding=probe_embedding,
                 allow_generation=allow_generation,
+                debug=debug,
             )
         return _complete_match_from_candidate(
             echoed,
@@ -1809,13 +2449,15 @@ def match_one_asset(
     customer_id: int,
     request_id: str,
     deadline: float | None = None,
+    primary_embedding: list[float] | None = None,
 ) -> dict[str, Any]:
     echoed = _echo_input(asset, customer_id)
     generation_config, generation_config_error = _parse_generation_config(asset)
     if generation_config_error:
         return _error_result(echoed, generation_config_error)
-    # Normalize echoed flag to canonical Y/N.
+    # Same gate under both names. N searches master and does not invent.
     echoed["GenerationConfig"] = generation_config
+    echoed["NewMasterCreationAllowed"] = generation_config
     allow_generation = generation_config == "Y"
 
     asset_class_id, asset_class_id_error = _require_asset_class_id(asset)
@@ -1823,11 +2465,22 @@ def match_one_asset(
         return _error_result(echoed, asset_class_id_error)
     echoed["AssetClassId"] = asset_class_id
 
+    category_error = _require_category_for_subcategory(asset)
+    if category_error:
+        return _error_result(echoed, category_error)
+
     asset_name = normalize_text(asset.get("AssetName"))
     if not asset_name:
         return _error_result(echoed, MSG_ASSET_NAME_REQUIRED)
     if len(asset_name) > MAX_ASSET_NAME_LENGTH:
         return _error_result(echoed, MSG_ASSET_NAME_TOO_LONG)
+
+    supplied = _caller_supplied_master(asset)
+    if supplied is not None:
+        # Class, category, subcategory, and make are already on the row.
+        # Do not embed, search, review, or generate.
+        return _caller_supplied_result(echoed, supplied)
+
     if _deadline_hit(deadline):
         return _error_result(echoed, MSG_TIMED_OUT)
 
@@ -1896,7 +2549,11 @@ def match_one_asset(
             debug["AssetDescription_for_embed"] = cleaned_desc_for_ctx or None
             debug["embed_queries"].append({"stage": "combined", "text": query_text})
         try:
-            embedding = generate_embedding(query_text, request_id=item_id)
+            embedding = (
+                primary_embedding
+                if primary_embedding
+                else generate_embedding(query_text, request_id=item_id)
+            )
         except Exception as exc:
             _log_stage_failure(item_id, "embed", exc)
             return _finish_with_debug(_error_result(echoed, _message_for_embed_exc(exc)), debug)
@@ -1913,7 +2570,11 @@ def match_one_asset(
     else:
         # Default: name-first embed, optional second query with raw description.
         try:
-            name_embedding = generate_embedding(asset_name, request_id=item_id)
+            name_embedding = (
+                primary_embedding
+                if primary_embedding
+                else generate_embedding(asset_name, request_id=item_id)
+            )
         except Exception as exc:
             _log_stage_failure(item_id, "embed", exc)
             return _finish_with_debug(_error_result(echoed, _message_for_embed_exc(exc)), debug)
@@ -1987,7 +2648,19 @@ def match_one_asset(
     # Secondary hierarchy-contextualized retrieval: 90%+ of customer master vectors have
     # empty/NA Model and embed "<AssetClass> <Category> <SubCategory> <MakeModel>".
     # Including caller's hierarchy labels rescues MakeModel-only rows without leaving scope.
-    hierarchy_prefix = " ".join(x for x in (asset_class, category, sub_category) if x)
+    # Use the master's own spelling for the caller's AssetClassId/CategoryId so "Vehicles"
+    # and "VEHICLES" embed the same way (QA #3).
+    hierarchy_prefix = " ".join(
+        x
+        for x in (
+            _canonical_hierarchy_label(
+                candidates, "assetclassid", "assetclass", asset_class_id, asset_class
+            ),
+            _canonical_hierarchy_label(candidates, "categoryid", "category", category_id, category),
+            sub_category,
+        )
+        if x
+    )
     if (
         hierarchy_prefix
         and (not candidates or (_best_score(candidates) or 0) < 0.78)
@@ -2016,6 +2689,20 @@ def match_one_asset(
         debug["candidates_merged"] = _candidate_debug_rows(candidates)
         debug["best_score_final"] = _best_score(candidates)
 
+    # The review prompt rejects a name that does not mention the subcategory.
+    # An exact stored make under the caller's class and category is still that catalog row.
+    exact_make = _pick_exact_catalog_make(
+        candidates,
+        asset_name,
+        sub_category_id=sub_category_id,
+        sub_category=sub_category,
+        caller_model=safe_str(echoed.get("Model")),
+    )
+    if exact_make is not None and not ENABLE_LLM_REVIEW:
+        if debug is not None:
+            debug["decision_path"] = "exact_make"
+        return _finish_with_debug(_exact_catalog_match_result(echoed, exact_make), debug)
+
     if not candidates:
         if debug is not None:
             debug["decision_path"] = "no_candidates"
@@ -2029,12 +2716,35 @@ def match_one_asset(
                 deadline,
                 probe_embedding=probe_embedding,
                 allow_generation=allow_generation,
+                debug=debug,
             ),
             debug,
         )
 
     # Optional enhancement: LLM reviews all above-threshold / MakeModel-rescued candidates.
     if ENABLE_LLM_REVIEW:
+        eligible = _candidates_above_threshold(
+            candidates,
+            asset_name,
+            asset_description,
+            allow_llm_ctx=True,
+        )
+        winner = _clear_winner(eligible, asset_name, asset_description)
+        if winner is not None:
+            if debug is not None:
+                debug["decision_path"] = "clear_winner"
+            return _finish_with_debug(
+                _complete_match_from_candidate(
+                    echoed,
+                    winner,
+                    asset_name,
+                    asset_description,
+                    item_id,
+                    deadline,
+                    allow_generation=allow_generation,
+                ),
+                debug,
+            )
         return _finish_with_debug(
             _llm_review_match(
                 echoed,
@@ -2046,6 +2756,7 @@ def match_one_asset(
                 debug=debug,
                 probe_embedding=probe_embedding,
                 allow_generation=allow_generation,
+                exact_fallback=exact_make,
             ),
             debug,
         )
@@ -2070,6 +2781,7 @@ def match_one_asset(
                 scoped_candidates=candidates,
                 probe_embedding=probe_embedding,
                 allow_generation=allow_generation,
+                debug=debug,
             ),
             debug,
         )
@@ -2129,7 +2841,10 @@ def _normalize_work_items(
             for a_idx, asset in enumerate(assets):
                 if not isinstance(asset, dict):
                     return [], f"requests[{g_idx}].assets[{a_idx}] must be an object"
-                work.append((customer_id, asset))
+                stamped, flag_error = _apply_group_creation_flag(asset, group)
+                if flag_error:
+                    return [], f"requests[{g_idx}].{flag_error}"
+                work.append((customer_id, stamped))
     else:
         # Legacy: single CustomerId + assets (same isolation; one customer for all rows).
         customer_id = to_int_or_none(body.get("CustomerId"))
@@ -2141,7 +2856,10 @@ def _normalize_work_items(
         for a_idx, asset in enumerate(assets):
             if not isinstance(asset, dict):
                 return [], f"assets[{a_idx}] must be an object"
-            work.append((customer_id, asset))
+            stamped, flag_error = _apply_group_creation_flag(asset, body)
+            if flag_error:
+                return [], flag_error
+            work.append((customer_id, stamped))
 
     if len(work) > MAX_ASSETS_PER_REQUEST:
         return [], f"At most {MAX_ASSETS_PER_REQUEST} assets allowed per request"
@@ -2169,6 +2887,31 @@ def _store_finished(
         )
 
 
+def _primary_embed_text(asset: dict[str, Any]) -> str | None:
+    """Text for the first embedding. None when the row will fail before search."""
+    if _caller_supplied_master(asset) is not None:
+        return None
+    if _require_asset_class_id(asset)[1]:
+        return None
+    if _require_category_for_subcategory(asset):
+        return None
+    asset_name = normalize_text(asset.get("AssetName"))
+    if not asset_name or len(asset_name) > MAX_ASSET_NAME_LENGTH:
+        return None
+    if not USE_COMBINED_EMBED_QUERY:
+        return asset_name
+    cleaned = clean_description_for_embed(
+        normalize_text(asset.get("AssetDescription")),
+        max_length=EMBED_DESCRIPTION_MAX_LENGTH,
+    )
+    return build_embed_query(
+        asset_name,
+        cleaned or None,
+        max_description_length=EMBED_DESCRIPTION_MAX_LENGTH,
+        max_embed_query_length=MAX_EMBED_QUERY_LENGTH,
+    )
+
+
 def _run_work_items(
     work: list[tuple[int, dict[str, Any]]],
     *,
@@ -2182,6 +2925,20 @@ def _run_work_items(
     results_slot: list[dict[str, Any] | None] = [None] * len(work)
     workers = max(1, min(MAX_PARALLEL_ITEMS, len(work)))
     deadline = time.monotonic() + BATCH_DEADLINE_SEC
+    primary_vectors: dict[int, list[float]] = {}
+    embed_texts: list[str] = []
+    embed_indexes: list[int] = []
+    for idx, (_customer_id, asset) in enumerate(work):
+        text = _primary_embed_text(asset)
+        if text:
+            embed_texts.append(text)
+            embed_indexes.append(idx)
+    if len(embed_texts) > 1:
+        try:
+            vectors = generate_embeddings(embed_texts, request_id=request_id)
+            primary_vectors = dict(zip(embed_indexes, vectors, strict=True))
+        except Exception as exc:
+            _log_stage_failure(request_id, "embed-batch", exc)
     pool = ThreadPoolExecutor(max_workers=workers)
     futures = {
         pool.submit(
@@ -2190,6 +2947,7 @@ def _run_work_items(
             customer_id=customer_id,
             request_id=request_id,
             deadline=deadline,
+            primary_embedding=primary_vectors.get(idx),
         ): idx
         for idx, (customer_id, asset) in enumerate(work)
     }

@@ -5,17 +5,19 @@ Ported from ``far-invoice-extractor`` (``app/models/asset.py``,
 for standalone master-record generation:
 
 1. **Single-Best Tracking Doctrine**:
-   - ``AuditIndicator`` in ``{"Yes", "No", "Not defined"}``.
-   - When ``AuditIndicator == "Yes"``, both ``TrackingMethod`` and ``AuditMethod``
-     must be non-null and belong to the same tier (strict 1:1 tier pairing).
-   - When ``AuditIndicator`` is ``"No"`` or ``"Not defined"``, both methods must be
-     ``None``.
-   - Any missing or invalid combination abstains to
-     ``("Not defined", None, None)`` rather than inventing a generic default.
-   - Wipe-path assignment does not trust that model guess. ``resolve_asset_tracking``
-     picks the pair from the asset text in a fixed order (software, vehicle, installed
-     plant, taggable default, and so on). End Point Management is a legal pair but is
-     not assigned; a laptop or desktop keeps Barcode Audit.
+   - ``AuditIndicator`` is the indicator code ``YES``, ``NO``, or ``NOTDEFINED``.
+   - ``TrackingMethod`` is the master name ``Indirect Tracking``, ``Direct Tracking``,
+     or ``Active Tracking``.
+   - ``AuditMethod`` is one audit-method code, never the display name. Each code
+     belongs to exactly one tracking method, and a row carries at most one.
+   - When ``AuditIndicator == "YES"``, both methods are set and the code belongs
+     to that tracking method.
+   - When ``AuditIndicator`` is ``NO`` or ``NOTDEFINED``, both methods are ``None``.
+   - Any missing, cross-tier, or multi-method combination abstains to
+     ``("NOTDEFINED", None, None)``.
+   - Wipe-path assignment does not trust a model guess. ``resolve_asset_tracking``
+     picks the pair from the asset text. ``END_MANAGEMENT`` is legal but is not
+     assigned; a laptop or desktop keeps ``BARCODE``.
 
 2. **Split-vs-Measure Doctrine**:
    - ``Split`` in ``{"Y", "N"}`` answers whether this asset/master type can be
@@ -33,57 +35,94 @@ from typing import Any
 
 from asset_master_match.utils.helpers import normalize_text
 
-# Canonical wire strings (exact match with far-invoice-extractor enums)
+# Wire values. Indicator and audit method are the stable codes. Tracking method
+# has no code column, so the master name is sent as stored.
 AUDIT_INDICATORS: tuple[str, ...] = (
-    "Yes",
-    "No",
-    "Not defined",
+    "YES",
+    "NO",
+    "NOTDEFINED",
 )
+
+TRACKING_INDIRECT = "Indirect Tracking"
+TRACKING_DIRECT = "Direct Tracking"
+TRACKING_ACTIVE = "Active Tracking"
 
 TRACKING_METHODS: tuple[str, ...] = (
-    "Manual Tracking",
-    "Passive Tracking",
-    "Active Tracking",
+    TRACKING_INDIRECT,
+    TRACKING_DIRECT,
+    TRACKING_ACTIVE,
 )
 
+# One code per master row. Display names (QR, Self Certification, ...) are not sent.
 AUDIT_METHODS: tuple[str, ...] = (
-    "Manual Audit",
-    "Title Deed Verification",
-    "Self Certification",
-    "Barcode Audit",
-    "RFID Audit",
+    "SELF_CERTIFICATION",
+    "MANUAL",
+    "BARCODE",
+    "RFID",
+    "BARCODE_RFID",
+    "END_MANAGEMENT",
     "GPS",
     "RTLS",
-    "End Point Management",
 )
 
-# Strict 1:1 tier pairing — every AuditMethod belongs to exactly one TrackingMethod.
-AUDIT_METHODS_BY_TIER: dict[str, frozenset[str]] = {
-    "Manual Tracking": frozenset(
-        {
-            "Manual Audit",
-            "Title Deed Verification",
-            "Self Certification",
-        }
-    ),
-    "Passive Tracking": frozenset(
-        {
-            "Barcode Audit",
-            "RFID Audit",
-        }
-    ),
-    "Active Tracking": frozenset(
-        {
-            "GPS",
-            "RTLS",
-            "End Point Management",
-        }
-    ),
+# Each code belongs to exactly one tracking method. A YES row carries one of them.
+AUDIT_METHOD_TRACKING: dict[str, str] = {
+    "SELF_CERTIFICATION": TRACKING_INDIRECT,
+    "MANUAL": TRACKING_DIRECT,
+    "BARCODE": TRACKING_DIRECT,
+    "RFID": TRACKING_DIRECT,
+    "BARCODE_RFID": TRACKING_DIRECT,
+    "END_MANAGEMENT": TRACKING_ACTIVE,
+    "GPS": TRACKING_ACTIVE,
+    "RTLS": TRACKING_ACTIVE,
 }
 
-_INDICATOR_BY_LOWER: dict[str, str] = {v.casefold(): v for v in AUDIT_INDICATORS}
-_TRACKING_BY_LOWER: dict[str, str] = {v.casefold(): v for v in TRACKING_METHODS}
-_AUDIT_BY_LOWER: dict[str, str] = {v.casefold(): v for v in AUDIT_METHODS}
+AUDIT_METHODS_BY_TIER: dict[str, frozenset[str]] = {
+    tracking: frozenset(
+        code for code, owner in AUDIT_METHOD_TRACKING.items() if owner == tracking
+    )
+    for tracking in TRACKING_METHODS
+}
+
+_INDICATOR_ALIASES: dict[str, str] = {
+    "yes": "YES",
+    "y": "YES",
+    "no": "NO",
+    "n": "NO",
+    "notdefined": "NOTDEFINED",
+    "undefined": "NOTDEFINED",
+}
+
+_TRACKING_ALIASES: dict[str, str] = {
+    "indirect tracking": TRACKING_INDIRECT,
+    "direct tracking": TRACKING_DIRECT,
+    "active tracking": TRACKING_ACTIVE,
+    # Previous wire name for the barcode / RFID tier.
+    "passive tracking": TRACKING_DIRECT,
+}
+
+# Compact (letters and digits only) so "QR+RFID" and "Self Certification" both resolve.
+_AUDIT_ALIASES: dict[str, str] = {
+    "selfcertification": "SELF_CERTIFICATION",
+    "manual": "MANUAL",
+    "manualaudit": "MANUAL",
+    "barcode": "BARCODE",
+    "barcodeaudit": "BARCODE",
+    "qr": "BARCODE",
+    "rfid": "RFID",
+    "rfidaudit": "RFID",
+    "barcoderfid": "BARCODE_RFID",
+    "qrrfid": "BARCODE_RFID",
+    "endmanagement": "END_MANAGEMENT",
+    "endpointmanagement": "END_MANAGEMENT",
+    "gps": "GPS",
+    "rtls": "RTLS",
+}
+
+# Old "Manual Tracking" pairs that still name one current code.
+_LEGACY_MANUAL_TRACKING_CODES: frozenset[str] = frozenset(
+    {"SELF_CERTIFICATION", "MANUAL"}
+)
 
 # Discrete vs continuous UOM sets (ported from far-invoice-extractor asset_service.py).
 # Matched case-insensitively after stripping non-alphanumerics ("Kg." -> "kg", "Sq. Ft" -> "sqft").
@@ -303,26 +342,27 @@ def is_valid_tracking_config(
     tracking_method: str | None,
     audit_method: str | None,
 ) -> bool:
-    """Validate (AuditIndicator, TrackingMethod, AuditMethod) under Single-Best Doctrine."""
+    """One indicator, and at most one audit-method code on its own tracking method."""
     if indicator not in AUDIT_INDICATORS:
         return False
-    if indicator == "Yes":
+    if indicator == "YES":
         if tracking_method is None or audit_method is None:
             return False
-        allowed = AUDIT_METHODS_BY_TIER.get(tracking_method, frozenset())
-        return audit_method in allowed
+        return AUDIT_METHOD_TRACKING.get(audit_method) == tracking_method
     return tracking_method is None and audit_method is None
 
 
-_BARCODE: tuple[str, str | None, str | None] = ("Yes", "Passive Tracking", "Barcode Audit")
-_RFID: tuple[str, str | None, str | None] = ("Yes", "Passive Tracking", "RFID Audit")
-_GPS: tuple[str, str | None, str | None] = ("Yes", "Active Tracking", "GPS")
-_RTLS: tuple[str, str | None, str | None] = ("Yes", "Active Tracking", "RTLS")
-_MANUAL: tuple[str, str | None, str | None] = ("Yes", "Manual Tracking", "Manual Audit")
-_TITLE: tuple[str, str | None, str | None] = ("Yes", "Manual Tracking", "Title Deed Verification")
-_SELF: tuple[str, str | None, str | None] = ("Yes", "Manual Tracking", "Self Certification")
-_NO_AUDIT: tuple[str, str | None, str | None] = ("No", None, None)
-_NOT_DEFINED: tuple[str, str | None, str | None] = ("Not defined", None, None)
+_BARCODE: tuple[str, str | None, str | None] = ("YES", TRACKING_DIRECT, "BARCODE")
+_RFID: tuple[str, str | None, str | None] = ("YES", TRACKING_DIRECT, "RFID")
+_BARCODE_RFID: tuple[str, str | None, str | None] = ("YES", TRACKING_DIRECT, "BARCODE_RFID")
+_GPS: tuple[str, str | None, str | None] = ("YES", TRACKING_ACTIVE, "GPS")
+_RTLS: tuple[str, str | None, str | None] = ("YES", TRACKING_ACTIVE, "RTLS")
+_MANUAL: tuple[str, str | None, str | None] = ("YES", TRACKING_DIRECT, "MANUAL")
+_SELF: tuple[str, str | None, str | None] = ("YES", TRACKING_INDIRECT, "SELF_CERTIFICATION")
+_NO_AUDIT: tuple[str, str | None, str | None] = ("NO", None, None)
+_NOT_DEFINED: tuple[str, str | None, str | None] = ("NOTDEFINED", None, None)
+
+_TOO_MANY = object()
 
 # First matching group wins. Short tokens use word boundaries so "car" does not hit "cartridge".
 _SOFTWARE_TERMS: tuple[str, ...] = (
@@ -471,10 +511,7 @@ _RACK_IT_TERMS: tuple[str, ...] = (
     "storage array",
     "disk array",
     "core switch",
-    "network switch",
     "san switch",
-    "ethernet switch",
-    "server",
 )
 
 
@@ -494,6 +531,38 @@ def _has_any(text: str, terms: tuple[str, ...]) -> bool:
     return any(_has_term(text, term) for term in terms)
 
 
+def _compact_token(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.casefold())
+
+
+def _indicator_code(value: str) -> str | None:
+    token = value.casefold().strip()
+    return _INDICATOR_ALIASES.get(token) or _INDICATOR_ALIASES.get(_compact_token(token))
+
+
+def _audit_code(value: str) -> str | None:
+    return _AUDIT_ALIASES.get(_compact_token(value))
+
+
+def _unwrap_one(value: Any) -> Any:
+    """One text value, None, or ``_TOO_MANY`` when more than one method was sent."""
+    if isinstance(value, list):
+        kept = [text for item in value if (text := _unwrap_scalar(item)) is not None]
+        if len(kept) > 1:
+            return _TOO_MANY
+        return kept[0] if kept else None
+    return _unwrap_scalar(value)
+
+
+def _tracking_matches(supplied: str, official: str, audit_code: str) -> bool:
+    folded = supplied.casefold().strip()
+    if folded in _TRACKING_ALIASES:
+        return _TRACKING_ALIASES[folded] == official
+    if folded == "manual tracking":
+        return audit_code in _LEGACY_MANUAL_TRACKING_CODES
+    return False
+
+
 def infer_tracking_config(
     *,
     asset_name: Any = "",
@@ -505,7 +574,10 @@ def infer_tracking_config(
     """Assign ``(AuditIndicator, TrackingMethod, AuditMethod)`` from the asset text.
 
     First matching group wins. A taggable physical asset that matches nothing more
-    specific gets Barcode Audit. End Point Management is never returned.
+    specific gets ``BARCODE``. ``END_MANAGEMENT`` is never returned. Land and
+    buildings are certified, because title-deed verification is not a method.
+    A rack server, blade, storage array, SAN switch, or core switch gets
+    ``BARCODE_RFID``. A tower server or an office network switch stays ``BARCODE``.
     """
     # Name, class, and category decide software vs fees. Description is included
     # below so "DG set" or "split AC" still matches when it is not the title.
@@ -528,11 +600,11 @@ def infer_tracking_config(
     if _has_any(text, _PLANT_TERMS):
         return _MANUAL
     if _has_any(text, _LAND_TERMS):
-        return _TITLE
+        return _SELF
     if _has_any(text, _CONSUMABLE_TERMS):
         return _NO_AUDIT
     if _has_any(text, _RACK_IT_TERMS):
-        return _RFID
+        return _BARCODE_RFID
     if text:
         return _BARCODE
     return _NOT_DEFINED
@@ -569,49 +641,48 @@ def resolve_tracking_config(
 ) -> tuple[str, str | None, str | None]:
     """Resolve and validate ``(AuditIndicator, TrackingMethod, AuditMethod)``.
 
-    Any missing, unrecognised, or cross-tier-mismatched proposal abstains to
-    ``("Not defined", None, None)``.
+    Display names are rewritten to codes. More than one audit method, or a code
+    on the wrong tracking method, abstains to ``("NOTDEFINED", None, None)``.
     """
     if not isinstance(raw, Mapping):
-        return ("Not defined", None, None)
+        return _NOT_DEFINED
 
-    ind_raw = _unwrap_scalar(
+    ind_raw = _unwrap_one(
         raw.get("audit_indicator")
         if "audit_indicator" in raw
         else raw.get("AuditIndicator", raw.get("indicator"))
     )
-    tm_raw = _unwrap_scalar(
+    tm_raw = _unwrap_one(
         raw.get("tracking_method")
         if "tracking_method" in raw
         else raw.get("TrackingMethod", raw.get("tracking_methods"))
     )
-    am_raw = _unwrap_scalar(
+    am_raw = _unwrap_one(
         raw.get("audit_method")
         if "audit_method" in raw
         else raw.get("AuditMethod", raw.get("audit_methods"))
     )
+    if _TOO_MANY in (ind_raw, tm_raw, am_raw) or ind_raw is None:
+        return _NOT_DEFINED
 
-    if ind_raw is None:
-        return ("Not defined", None, None)
-    indicator = _INDICATOR_BY_LOWER.get(ind_raw.casefold())
+    indicator = _indicator_code(ind_raw)
     if indicator is None:
-        return ("Not defined", None, None)
+        return _NOT_DEFINED
+    if indicator != "YES":
+        if tm_raw is not None or am_raw is not None:
+            return _NOT_DEFINED
+        return (indicator, None, None)
+    if tm_raw is None or am_raw is None:
+        return _NOT_DEFINED
 
-    tracking_method: str | None = None
-    if tm_raw is not None:
-        tracking_method = _TRACKING_BY_LOWER.get(tm_raw.casefold())
-        if tracking_method is None:
-            return ("Not defined", None, None)
-
-    audit_method: str | None = None
-    if am_raw is not None:
-        audit_method = _AUDIT_BY_LOWER.get(am_raw.casefold())
-        if audit_method is None:
-            return ("Not defined", None, None)
-
+    audit_method = _audit_code(am_raw)
+    if audit_method is None:
+        return _NOT_DEFINED
+    tracking_method = AUDIT_METHOD_TRACKING[audit_method]
+    if not _tracking_matches(tm_raw, tracking_method, audit_method):
+        return _NOT_DEFINED
     if not is_valid_tracking_config(indicator, tracking_method, audit_method):
-        return ("Not defined", None, None)
-
+        return _NOT_DEFINED
     return (indicator, tracking_method, audit_method)
 
 

@@ -1,5 +1,6 @@
 # Azure Functions — Python 3.11
 azure-functions==1.18.0
+azure-data-tables==12.7.0
 google-genai==2.33.0
 pinecone==10.1.0
 tenacity==9.1.4

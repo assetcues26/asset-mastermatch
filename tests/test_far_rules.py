@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from asset_master_match.core.far_rules import (
+    AUDIT_METHODS,
     AUDIT_METHODS_BY_TIER,
     canonical_uom,
     extract_uom_from_asset,
@@ -21,84 +22,129 @@ class TestResolveTrackingConfig:
     @pytest.mark.parametrize(
         ("tracking_method", "audit_method"),
         [
-            ("Manual Tracking", "Manual Audit"),
-            ("Manual Tracking", "Title Deed Verification"),
-            ("Manual Tracking", "Self Certification"),
-            ("Passive Tracking", "Barcode Audit"),
-            ("Passive Tracking", "RFID Audit"),
+            ("Indirect Tracking", "SELF_CERTIFICATION"),
+            ("Direct Tracking", "MANUAL"),
+            ("Direct Tracking", "BARCODE"),
+            ("Direct Tracking", "RFID"),
+            ("Direct Tracking", "BARCODE_RFID"),
             ("Active Tracking", "GPS"),
             ("Active Tracking", "RTLS"),
-            ("Active Tracking", "End Point Management"),
+            ("Active Tracking", "END_MANAGEMENT"),
         ],
     )
     def test_valid_yes_tier_pairs_accepted(self, tracking_method: str, audit_method: str):
         assert resolve_tracking_config(
             {
-                "audit_indicator": "Yes",
+                "audit_indicator": "YES",
                 "tracking_method": tracking_method,
                 "audit_method": audit_method,
             }
-        ) == ("Yes", tracking_method, audit_method)
+        ) == ("YES", tracking_method, audit_method)
 
-    def test_all_eight_audit_methods_covered(self):
-        total = sum(len(methods) for methods in AUDIT_METHODS_BY_TIER.values())
-        assert total == 8
+    def test_each_code_belongs_to_one_tracking_method(self):
+        seen: set[str] = set()
+        for methods in AUDIT_METHODS_BY_TIER.values():
+            assert methods.isdisjoint(seen)
+            assert len(methods) >= 1
+            seen.update(methods)
+        assert seen == set(AUDIT_METHODS)
+        assert len(AUDIT_METHODS) == 8
+
+    def test_display_names_become_codes(self):
+        assert resolve_tracking_config(
+            {
+                "audit_indicator": "Yes",
+                "tracking_method": "Direct Tracking",
+                "audit_method": "QR",
+            }
+        ) == ("YES", "Direct Tracking", "BARCODE")
+        assert resolve_tracking_config(
+            {
+                "audit_indicator": "Yes",
+                "tracking_method": "Direct Tracking",
+                "audit_method": "QR+RFID",
+            }
+        ) == ("YES", "Direct Tracking", "BARCODE_RFID")
+        assert resolve_tracking_config(
+            {
+                "audit_indicator": "Yes",
+                "tracking_method": "Passive Tracking",
+                "audit_method": "Barcode Audit",
+            }
+        ) == ("YES", "Direct Tracking", "BARCODE")
+        assert resolve_tracking_config(
+            {
+                "audit_indicator": "Yes",
+                "tracking_method": "Manual Tracking",
+                "audit_method": "Self Certification",
+            }
+        ) == ("YES", "Indirect Tracking", "SELF_CERTIFICATION")
 
     @pytest.mark.parametrize(
         ("tracking_method", "audit_method"),
         [
-            ("Passive Tracking", "GPS"),
-            ("Active Tracking", "Barcode Audit"),
-            ("Manual Tracking", "RFID Audit"),
-            ("Active Tracking", "Manual Audit"),
-            ("Passive Tracking", "Title Deed Verification"),
+            ("Direct Tracking", "GPS"),
+            ("Active Tracking", "BARCODE"),
+            ("Indirect Tracking", "RFID"),
+            ("Active Tracking", "MANUAL"),
+            ("Direct Tracking", "SELF_CERTIFICATION"),
+            ("Indirect Tracking", "QR+RFID"),
         ],
     )
     def test_cross_tier_mismatch_abstains(self, tracking_method: str, audit_method: str):
         assert resolve_tracking_config(
             {
-                "audit_indicator": "Yes",
+                "audit_indicator": "YES",
                 "tracking_method": tracking_method,
                 "audit_method": audit_method,
             }
-        ) == ("Not defined", None, None)
+        ) == ("NOTDEFINED", None, None)
+
+    def test_more_than_one_audit_method_abstains(self):
+        assert resolve_tracking_config(
+            {
+                "audit_indicator": "YES",
+                "tracking_method": "Direct Tracking",
+                "audit_method": ["BARCODE", "RFID"],
+            }
+        ) == ("NOTDEFINED", None, None)
 
     def test_yes_missing_tracking_or_audit_method_abstains(self):
         assert resolve_tracking_config(
-            {"audit_indicator": "Yes", "tracking_method": None, "audit_method": "Barcode Audit"}
-        ) == ("Not defined", None, None)
+            {"audit_indicator": "YES", "tracking_method": None, "audit_method": "BARCODE"}
+        ) == ("NOTDEFINED", None, None)
         assert resolve_tracking_config(
             {
-                "audit_indicator": "Yes",
-                "tracking_method": "Passive Tracking",
+                "audit_indicator": "YES",
+                "tracking_method": "Direct Tracking",
                 "audit_method": None,
             }
-        ) == ("Not defined", None, None)
+        ) == ("NOTDEFINED", None, None)
 
     def test_no_and_not_defined_with_null_methods_accepted(self):
         assert resolve_tracking_config(
-            {"audit_indicator": "No", "tracking_method": None, "audit_method": None}
-        ) == ("No", None, None)
+            {"audit_indicator": "NO", "tracking_method": None, "audit_method": None}
+        ) == ("NO", None, None)
         assert resolve_tracking_config(
-            {"audit_indicator": "Not defined", "tracking_method": None, "audit_method": None}
-        ) == ("Not defined", None, None)
+            {"audit_indicator": "Not Defined", "tracking_method": None, "audit_method": None}
+        ) == ("NOTDEFINED", None, None)
 
-    @pytest.mark.parametrize("indicator", ["No", "Not defined"])
+    @pytest.mark.parametrize("indicator", ["NO", "NOTDEFINED"])
     def test_non_yes_with_non_null_methods_abstains(self, indicator: str):
         assert resolve_tracking_config(
             {
                 "audit_indicator": indicator,
-                "tracking_method": "Passive Tracking",
-                "audit_method": "Barcode Audit",
+                "tracking_method": "Direct Tracking",
+                "audit_method": "BARCODE",
             }
-        ) == ("Not defined", None, None)
+        ) == ("NOTDEFINED", None, None)
         assert resolve_tracking_config(
             {
                 "audit_indicator": indicator,
                 "tracking_method": None,
                 "audit_method": "GPS",
             }
-        ) == ("Not defined", None, None)
+        ) == ("NOTDEFINED", None, None)
 
     def test_case_insensitive_and_legacy_list_coercion(self):
         assert resolve_tracking_config(
@@ -107,61 +153,74 @@ class TestResolveTrackingConfig:
                 "tracking_method": ["active tracking"],
                 "audit_method": ["end point management"],
             }
-        ) == ("Yes", "Active Tracking", "End Point Management")
+        ) == ("YES", "Active Tracking", "END_MANAGEMENT")
 
     def test_missing_or_unknown_values_abstain(self):
-        assert resolve_tracking_config(None) == ("Not defined", None, None)
-        assert resolve_tracking_config({}) == ("Not defined", None, None)
+        assert resolve_tracking_config(None) == ("NOTDEFINED", None, None)
+        assert resolve_tracking_config({}) == ("NOTDEFINED", None, None)
         assert resolve_tracking_config({"audit_indicator": "Parent linked"}) == (
-            "Not defined",
+            "NOTDEFINED",
             None,
             None,
         )
         assert resolve_tracking_config(
             {
-                "audit_indicator": "Yes",
+                "audit_indicator": "YES",
                 "tracking_method": "Active Tracking",
                 "audit_method": "Magic Scanner",
             }
-        ) == ("Not defined", None, None)
+        ) == ("NOTDEFINED", None, None)
+        assert resolve_tracking_config(
+            {
+                "audit_indicator": "YES",
+                "tracking_method": "Manual Tracking",
+                "audit_method": "Title Deed Verification",
+            }
+        ) == ("NOTDEFINED", None, None)
 
 
 class TestInferTrackingConfig:
     @pytest.mark.parametrize(
         ("name", "description", "asset_class", "expected"),
         [
-            ("ELECTRIC OVEN", "", "", ("Yes", "Passive Tracking", "Barcode Audit")),
-            ("PEDESTAL FAN", "", "Furniture", ("Yes", "Passive Tracking", "Barcode Audit")),
-            ("Apple MacBook Pro 14", "", "Computers", ("Yes", "Passive Tracking", "Barcode Audit")),
+            ("ELECTRIC OVEN", "", "", ("YES", "Direct Tracking", "BARCODE")),
+            ("PEDESTAL FAN", "", "Furniture", ("YES", "Direct Tracking", "BARCODE")),
+            ("Apple MacBook Pro 14", "", "Computers", ("YES", "Direct Tracking", "BARCODE")),
             (
                 "Dell OptiPlex desktop",
                 "includes office license",
                 "IT Assets",
-                ("Yes", "Passive Tracking", "Barcode Audit"),
+                ("YES", "Direct Tracking", "BARCODE"),
             ),
             (
                 "Adobe Photoshop license",
                 "",
                 "Software",
-                ("Yes", "Manual Tracking", "Self Certification"),
+                ("YES", "Indirect Tracking", "SELF_CERTIFICATION"),
             ),
-            ("Office 365 subscription", "", "", ("Yes", "Manual Tracking", "Self Certification")),
-            ("Tata truck", "", "Vehicles", ("Yes", "Active Tracking", "GPS")),
-            ("Land Rover Defender", "", "", ("Yes", "Active Tracking", "GPS")),
-            ("Yard forklift", "", "", ("Yes", "Active Tracking", "GPS")),
-            ("Warehouse forklift", "", "", ("Yes", "Active Tracking", "RTLS")),
-            ("CNC lathe", "", "", ("Yes", "Active Tracking", "RTLS")),
-            ("Voltas cassette AC", "", "", ("Yes", "Manual Tracking", "Manual Audit")),
-            ("Window AC", "", "", ("Yes", "Passive Tracking", "Barcode Audit")),
-            ("Diesel generator", "", "", ("Yes", "Manual Tracking", "Manual Audit")),
-            ("Freehold land", "", "", ("Yes", "Manual Tracking", "Title Deed Verification")),
-            ("Building works", "", "", ("Yes", "Manual Tracking", "Title Deed Verification")),
-            ("Dell PowerEdge rack server", "", "", ("Yes", "Passive Tracking", "RFID Audit")),
-            ("Windows server license", "", "", ("Yes", "Manual Tracking", "Self Certification")),
-            ("Project salary", "", "", ("Not defined", None, None)),
-            ("Sugar 25 KG", "", "", ("No", None, None)),
-            ("Car lift", "", "", ("Yes", "Manual Tracking", "Manual Audit")),
-            ("Furnace oil", "", "", ("No", None, None)),
+            ("Office 365 subscription", "", "", ("YES", "Indirect Tracking", "SELF_CERTIFICATION")),
+            ("Tata truck", "", "Vehicles", ("YES", "Active Tracking", "GPS")),
+            ("Land Rover Defender", "", "", ("YES", "Active Tracking", "GPS")),
+            ("Yard forklift", "", "", ("YES", "Active Tracking", "GPS")),
+            ("Warehouse forklift", "", "", ("YES", "Active Tracking", "RTLS")),
+            ("CNC lathe", "", "", ("YES", "Active Tracking", "RTLS")),
+            ("Voltas cassette AC", "", "", ("YES", "Direct Tracking", "MANUAL")),
+            ("Window AC", "", "", ("YES", "Direct Tracking", "BARCODE")),
+            ("Diesel generator", "", "", ("YES", "Direct Tracking", "MANUAL")),
+            ("Freehold land", "", "", ("YES", "Indirect Tracking", "SELF_CERTIFICATION")),
+            ("Building works", "", "", ("YES", "Indirect Tracking", "SELF_CERTIFICATION")),
+            ("Dell PowerEdge rack server", "", "", ("YES", "Direct Tracking", "BARCODE_RFID")),
+            ("Core switch 48 port", "", "", ("YES", "Direct Tracking", "BARCODE_RFID")),
+            ("HPE blade server", "", "", ("YES", "Direct Tracking", "BARCODE_RFID")),
+            ("NetApp storage array", "", "", ("YES", "Direct Tracking", "BARCODE_RFID")),
+            ("Brocade SAN switch", "", "", ("YES", "Direct Tracking", "BARCODE_RFID")),
+            ("Dell tower server", "", "", ("YES", "Direct Tracking", "BARCODE")),
+            ("Office network switch", "", "", ("YES", "Direct Tracking", "BARCODE")),
+            ("Windows server license", "", "", ("YES", "Indirect Tracking", "SELF_CERTIFICATION")),
+            ("Project salary", "", "", ("NOTDEFINED", None, None)),
+            ("Sugar 25 KG", "", "", ("NO", None, None)),
+            ("Car lift", "", "", ("YES", "Direct Tracking", "MANUAL")),
+            ("Furnace oil", "", "", ("NO", None, None)),
         ],
     )
     def test_asset_text_picks_the_pair(self, name, description, asset_class, expected):
@@ -175,7 +234,7 @@ class TestInferTrackingConfig:
         )
 
     def test_measurable_uom_forces_no_audit(self):
-        assert infer_tracking_config(asset_name="Laptop", uom="KG") == ("No", None, None)
+        assert infer_tracking_config(asset_name="Laptop", uom="KG") == ("NO", None, None)
 
     def test_model_pair_cannot_override_a_named_asset(self):
         assert resolve_asset_tracking(
@@ -185,7 +244,14 @@ class TestInferTrackingConfig:
                 "audit_method": "End Point Management",
             },
             asset_name="Dell Latitude laptop",
-        ) == ("Yes", "Passive Tracking", "Barcode Audit")
+        ) == ("YES", "Direct Tracking", "BARCODE")
+
+    def test_inferred_audit_method_is_one_code(self):
+        indicator, tracking, audit = infer_tracking_config(asset_name="Dell rack server")
+        assert indicator == "YES"
+        assert tracking == "Direct Tracking"
+        assert audit == "BARCODE_RFID"
+        assert audit in AUDIT_METHODS_BY_TIER[tracking]
 
 
 class TestSplitAndUomRules:

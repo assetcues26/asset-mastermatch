@@ -132,11 +132,11 @@ def test_build_wipe_master_prompt_includes_context():
     assert "Cost=185000" in prompt
     assert "Count=1" in prompt
     assert "UOM=NOS" in prompt
-    assert "audit_indicator" in prompt
-    assert "tracking_method" in prompt
-    assert "audit_method" in prompt
-    assert '"split"' in prompt
+    assert "sub_category" in prompt
+    assert "<existing_subcategories>\n(none)\n</existing_subcategories>" in prompt
+    assert "<asset_class>" in prompt
     assert '"model"' in prompt
+    assert "audit_method" not in prompt
     assert "untrusted" in prompt.lower() or "DATA only" in prompt
 
 

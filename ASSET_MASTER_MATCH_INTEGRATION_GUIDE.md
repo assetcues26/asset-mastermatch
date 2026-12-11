@@ -102,6 +102,7 @@ Supported when all assets in the batch belong to the same `CustomerId`.
 | `requests` | `array<object>` | Yes *(Option A)* | Non-empty array of `{ "CustomerId", "assets" }` objects. |
 | `CustomerId` | `integer` | **Yes** | Required per group in `requests[]` (Option A) or at root (Option B). Integer-valued strings (e.g. `"1072"`) are accepted and parsed to `int`. Missing/non-integer returns `HTTP 400`. |
 | `assets` | `array<object>` | **Yes** | Non-empty array of asset objects (`1..50` total assets per HTTP request). |
+| `NewMasterCreationAllowed` | `string` | No | Batch gate, same meaning as per-asset `GenerationConfig`. `"N"` searches master and does not invent make, model, subcategory, or audit. Absent or `"Y"` allows generation. An asset that sets its own flag keeps that value. Echoed on every result as `"Y"` or `"N"`. |
 
 #### Per-Asset Object Fields (`assets[i]`)
 | Field | Type | Required | Technical Behavior |
@@ -230,9 +231,9 @@ Applies to **Outcome 3 (New Master Generated)**:
 | `MakeModelId` | `null` | Always `null`. |
 | `Model` | `string \| null` | Generated product model (`<= 150` chars) when distinct from `MakeModel`; `null` for unbranded/generic items. |
 | `ModelId` | `null` | Always `null`. |
-| `AuditIndicator` | `string` | Strictly one of: `"Yes"`, `"No"`, `"Not defined"`. |
-| `TrackingMethod` | `string \| null` | Non-null **only** when `AuditIndicator == "Yes"`; `null` otherwise (see enum table in Section 5.3). |
-| `AuditMethod` | `string \| null` | Non-null **only** when `AuditIndicator == "Yes"`; `null` otherwise (see enum table in Section 5.3). |
+| `AuditIndicator` | `string` | Indicator code: `"YES"`, `"NO"`, or `"NOTDEFINED"`. |
+| `TrackingMethod` | `string \| null` | Non-null **only** when `AuditIndicator == "YES"`; `null` otherwise (see enum table in Section 5.3). |
+| `AuditMethod` | `string \| null` | One audit-method **code** when `AuditIndicator == "YES"`; `null` otherwise. Display names are not sent. |
 | `Split` | `string` | Strictly `"Y"` or `"N"`. |
 
 ---
@@ -240,23 +241,25 @@ Applies to **Outcome 3 (New Master Generated)**:
 ### 5.3 Enumerations & Invariants for New-Master Fields (`MatchFound == "N"`)
 
 #### `AuditIndicator`, `TrackingMethod`, and `AuditMethod` Pairing Rules
-On a new-master row the service assigns this triple from the asset text. First match wins: software licence or subscription → Self Certification; salary or service fee → Not defined; consumable or measurable UOM → No; road or yard vehicle → GPS; indoor moving machine → RTLS; installed plant (split or cassette AC, HVAC, lift, diesel generator, transformer) → Manual Audit; land or building → Title Deed Verification; rack server or network switch → RFID Audit; every other taggable asset, including ovens, fans, chairs, laptops, and desktops → Barcode Audit. End Point Management is not returned.
+On a new-master row the service assigns this triple from the asset text. `AuditIndicator` and `AuditMethod` are the stable codes. `TrackingMethod` is the master name. A row carries at most one audit method, and that code belongs only to its tracking method.
+
+First match wins: software licence or subscription → `SELF_CERTIFICATION`; salary or service fee → `NOTDEFINED`; consumable or measurable UOM → `NO`; road or yard vehicle → `GPS`; indoor moving machine → `RTLS`; installed plant (split or cassette AC, HVAC, lift, diesel generator, transformer) → `MANUAL`; land or building → `SELF_CERTIFICATION`; rack server, blade server, storage array, SAN switch, or core switch → `BARCODE_RFID`; every other taggable asset, including ovens, fans, chairs, laptops, and desktops → `BARCODE`. `END_MANAGEMENT` is legal and is not assigned.
 
 The stored triple always satisfies these invariants:
 
-1. If `AuditIndicator` is `"No"` or `"Not defined"`:
+1. If `AuditIndicator` is `"NO"` or `"NOTDEFINED"`:
    - `TrackingMethod` is guaranteed `null`
    - `AuditMethod` is guaranteed `null`
-2. If `AuditIndicator` is `"Yes"`:
-   - Both `TrackingMethod` and `AuditMethod` are guaranteed **non-null** and belong to one of the valid pairs below:
+2. If `AuditIndicator` is `"YES"`:
+   - Both `TrackingMethod` and `AuditMethod` are guaranteed **non-null**, and `AuditMethod` is exactly one code from that tracking method:
 
-| `AuditIndicator` | `TrackingMethod` (Exact String) | Allowed `AuditMethod` Values (Exact String) |
+| `AuditIndicator` | `TrackingMethod` (Exact String) | Allowed `AuditMethod` code (exactly one) |
 | :--- | :--- | :--- |
-| `"Yes"` | `"Manual Tracking"` | `"Manual Audit"` \| `"Title Deed Verification"` \| `"Self Certification"` |
-| `"Yes"` | `"Passive Tracking"` | `"Barcode Audit"` \| `"RFID Audit"` |
-| `"Yes"` | `"Active Tracking"` | `"GPS"` \| `"RTLS"` |
-| `"No"` | `null` | `null` |
-| `"Not defined"` | `null` | `null` |
+| `"YES"` | `"Indirect Tracking"` | `"SELF_CERTIFICATION"` |
+| `"YES"` | `"Direct Tracking"` | `"MANUAL"` \| `"BARCODE"` \| `"RFID"` \| `"BARCODE_RFID"` |
+| `"YES"` | `"Active Tracking"` | `"END_MANAGEMENT"` \| `"GPS"` \| `"RTLS"` |
+| `"NO"` | `null` | `null` |
+| `"NOTDEFINED"` | `null` | `null` |
 
 #### `Split` Values
 - `"Y"` — Discrete/countable asset type that can be split into individual unit records.
@@ -428,7 +431,7 @@ The stored triple always satisfies these invariants:
         "MakeModelId": null,
         "Model": null,
         "ModelId": null,
-        "AuditIndicator": "No",
+        "AuditIndicator": "NO",
         "TrackingMethod": null,
         "AuditMethod": null,
         "Split": "N"

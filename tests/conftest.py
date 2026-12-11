@@ -57,9 +57,17 @@ def mock_embedding(monkeypatch):
         def _embed(*_a, **_k):
             return vec
 
+        def _embed_many(texts, request_id=""):
+            del request_id
+            return [list(vec) for _ in texts]
+
         monkeypatch.setattr(
             "asset_master_match.services.match_service.generate_embedding",
             _embed,
+        )
+        monkeypatch.setattr(
+            "asset_master_match.services.match_service.generate_embeddings",
+            _embed_many,
         )
 
     return _apply
